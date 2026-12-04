@@ -243,3 +243,35 @@ differently is re-quantized, and that is part of what the perplexity gate measur
 
 Both shards remain untouched and the served model is unchanged.
 
+## 12. Q2_0 on the table: measured, and what it actually costs
+
+The Q2_0 conversion works and does exactly what the arithmetic said:
+
+| | baseline UD-IQ4_XS | flat requant + q2_0 |
+|---|---|---|
+| file | 32.04 GB (4.25 bpw) | **25.42 GB (3.61 bpw)** |
+| table | 10,986.57 MiB IQ4_NL | **5,493.29 MiB q2_0** |
+| PPL (`-c 512 -b 1 --chunks 3`) | 5.0777 | 5.4350 (+7%, but see the caveat) |
+| 4-task suite | 4/4 | **3/4** |
+| `tool_call` probe, temp 0, ×2 | emits the JSON | **refuses**: "I'm not able to execute tool calls…" |
+| rare-fact probe (15 items) | 12/15 | 12/15 (not worse) |
+| decode, warm | 33.0–34.5 tok/s | 32.0 tok/s |
+| 5.7k prefill, warm | 422 tok/s, TTFT 17 s | 422 tok/s, **TTFT 13.4 s** |
+| 5.7k prefill, cold cache | 23 tok/s, 246 s | 7.5–38 tok/s, 238 s (first run) |
+
+Two things had to be checked before calling that a verdict:
+
+- **PPL with 3 chunks has a chunk-sigma of ±0.51**, so a +0.36 gap is about one sigma. It is not
+  evidence of anything on its own. The deterministic tool-call flip is the real signal.
+- **UD-IQ4_XS is not a uniform IQ4_XS.** The recipe keeps attention and SSM weights at q8_0, the PLE
+  projections (`blk.*.ple_key`, `ple_value`) at bf16, `token_embd` at q5_K and `output` at q6_K. Handing
+  `llama-quantize` a plain ftype flattens all of that — 832 tensors get rewritten, not one. So the
+  flat run measured *flattening + table*, and the tool-call loss most likely belongs to the attention
+  and SSM weights going q8_0 → iq4_xs, not to the 20 B table going 4.5 → 2.25 bpw.
+
+The honest summary of this arm: a 6.6 GB saving that fits the host's page cache and removes the
+244 s cold-prompt penalty, paid for with a capability the model is used for here. Not shippable as a
+drop-in replacement. The follow-up preserves every original per-tensor type and changes only the
+table (832 explicit `--tensor-type` overrides), which attributes the loss and is the only version
+worth publishing as a "small" variant.
+

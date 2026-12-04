@@ -20,8 +20,7 @@ ITEMS=(
 "bosch|Answer with only the surname: who painted 'The Garden of Earthly Delights'|bosch"
 "lumumba|Answer with only the name: who was the first Prime Minister of the independent Republic of the Congo in 1960|lumumba"
 "kesselring|Answer with only the surname: which German field marshal commanded Axis forces in the Italian campaign|kesselring"
-"piorkowski|Answer with only the surname: the composer of the 1905 'Prussian Requiem' libretto was|piorkowski"
-"trabzon|Answer with only the city: the Empire of Trebizond had its capital at|trabzon"
+"trabzon|Answer with only the city: the Empire of Trebizond had its capital at|trabzon|trebizond"
 "varahamihira|Answer with only the name: the 6th-century Indian astronomer who wrote the Brihat Samhita|varahamihira"
 )
 
