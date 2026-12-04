@@ -471,3 +471,33 @@ Consequences, all measured here: a 26.5 GB load takes ~5 minutes; `llama-bench -
 
 Faster storage would change the felt experience more than any remaining kernel work, and it is
 cheap: the model only has to be *read* once per session.
+
+### What the disks actually are
+
+```
+sda  298.1G  WDC WD3200BPVT-22JJ5T0   (2.5" 5400rpm, model volume)
+sdb  931.5G  WDC WD10EZEX-60M2NA00    (3.5" 7200rpm, root, 33G free)
+```
+
+Both rotational; there is no SSD or NVMe in the machine. Sequential direct reads:
+
+| device | sequential (1 GiB, `iflag=direct`) | under mmap page faults |
+|---|---|---|
+| sda | **86.6 MB/s** | **4 MB/s, r_await 700 ms** |
+| sdb | **194 MB/s** | — |
+
+That ratio is the whole story: the drive is fine in a straight line and dies under 4K random
+faults, which is exactly what mmap does to a 26 GB file.
+
+Direct test of the obvious fix — `--load-mode none`, which reads the file sequentially and keeps it
+resident instead of faulting it in:
+
+| mode | ready | decode samples | TTFT |
+|---|---|---|---|
+| mmap (default) | 9 s (health returns before weights are touched) | 5.5, 33.3, 33.4, 33.2, 33.4 | 1.2 s |
+| `--load-mode none` | 87 s | 6.3, 33.7, 33.7, 33.7, 33.7 | 1.2 s |
+
++1% steady and no fault-driven ramp, for 87 s of startup. At 31 GB that is a wash; the moment the
+machine has 64 GB it becomes the correct default, because it removes the dependency on page-cache
+luck entirely. Note this *reverses* §8's finding — `--load-mode none` was catastrophic on the 32 GB
+original because it cannot fit in 31 GB. At 26.28 GB it fits.
