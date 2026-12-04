@@ -1,0 +1,33 @@
+From f55e0a903166b72c86058b96ef01e3e34170b86c Mon Sep 17 00:00:00 2001
+From: doteyeso-ops <doteyeso-ops@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 14:50:20 -0600
+Subject: [PATCH] ggml-cuda: extend the sm_60 MoE LUT to expert matrices with
+ ne[1] >= 256
+
+The gate required ne[1] >= 1024, which excludes ffn_gate_exps and ffn_up_exps
+([2048, 512, 256]) even when their type is Q4_K. Lowering it to 256 brings all three
+expert tensors per layer through the LUT.
+
+Verified with the kernel reference check (GGML_CUDA_SM60_LUT_CHECK=1) against the stock
+kernel on the newly eligible shapes: maxabs 4.8e-07, nbad 0, nbad5 0.
+Paired decode on Qwen4-35B-A3B: 34.0 tok/s steady with the LUT vs 31.4-33.2 without.
+---
+ ggml/src/ggml-cuda/mmvq.cu | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 0395190..7c63cf8 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1473,7 +1473,7 @@ void ggml_cuda_mul_mat_vec_q(
+     // plane layout.
+     static const bool q4k_moe_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q4K_MOE") != nullptr;
+     const bool moe_lut = !q4k_moe_lut_off && ids != nullptr && fusion == nullptr &&
+-        src0->type == GGML_TYPE_Q4_K && src0->ne[0] % QK_K == 0 && src0->ne[1] >= 1024 &&
++        src0->type == GGML_TYPE_Q4_K && src0->ne[0] % QK_K == 0 && src0->ne[1] >= 256 &&
+         src0->ne[2] >= 1 && src0->ne[3] == 1 && dst->ne[2] == 1 &&
+         ggml_is_contiguous(src0) && ggml_cuda_sm60_lut_available() &&
+         ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL;
+-- 
+2.43.0
+

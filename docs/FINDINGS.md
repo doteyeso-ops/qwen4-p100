@@ -399,3 +399,68 @@ What does transfer is its method: a same-session null control, because their cro
 21.7% — larger than any effect they were chasing. That is exactly the discipline that caught the
 36.2 tok/s mirage in §13. Keep the null control, drop the asset.
 
+## 16. Extending the LUT to all three expert tensors — and why it still doesn't help at 32k
+
+The gate was `src0->type == Q4_K && src0->ne[1] >= 1024`. `ffn_gate_exps` and `ffn_up_exps` are
+`[2048, 512, 256]`, so they failed on the shape alone — `ffn_down_exps` is `[512, 2048, 256]`. Their
+type was also IQ4_XS, so two things had to change, and they were separated deliberately:
+
+1. **Re-quantize the 80 gate/up tensors to Q4_K** (pinned, everything else untouched):
+   `qwen4-ple-q2_0-lut.gguf`, 26.56 GB, 3.81 bpw (+0.56 GB), **PPL 5.1504** vs the shipped
+   5.1517 — quality unchanged.
+2. **Lower the gate to `ne[1] >= 256`** (commit `f55e0a9`).
+
+Correctness was checked with the kernel's own reference path, which runs the stock kernel beside the
+LUT and diffs the outputs — the check the earlier synthetic harness failed to be:
+
+```
+[lut-check q4k-moe] blk.12.ffn_gate_exps.weight  ch=8 n=4096  maxabs=4.77e-07  nbad=0  nbad5=0
+[lut-check q4k-moe] blk.12.ffn_up_exps.weight    ch=8 n=4096  maxabs=4.77e-07  nbad=0  nbad5=0
+```
+
+That is fp32 round-off. The extension is exact, and it is the first real numerics verification of
+this kernel on the gate/up shapes (the previous "bit-exact" claim came from a harness that asserted on
+its own context setup and never ran).
+
+**At small context it pays.** Paired, one load per arm, warm-up first, the on-arm running *first* so
+it paid the cold cache: LUT on 34.0 tok/s steady vs off 31.4–33.2. **~+2.4%**, in the conservative
+direction.
+
+**At production context it does not run at all.** With `-c 32768`:
+
+| ncmoe | VRAM | headroom | repacked | falling back | decode |
+|---|---|---|---|---|---|
+| 13 | 15,555 MiB | 829 MiB | **0** | 0 | 33.27 / 33.08 / 33.41 |
+| 12 | 15,987 MiB | 397 MiB | **0** | 0 | 33.90 / 34.22 / 34.03 |
+
+Zero repacks, zero fallbacks — the path is never entered, and `ncmoe 12` still beats `13` by ~2%, so
+there is nothing to recover by moving another layer off the card. An earlier service log shows the
+mechanism at the moment it *was* attempted:
+
+```
+[sm60-lut] cudaMalloc(417177600) failed, falling back to the stock kernel
+```
+
+**398 MB of staging**, demanded at first dispatch, against a KV cache that has already taken the rest
+of the card at 32k. The kernel's +2.4% is therefore gated on free VRAM that the production context
+consumes by design. The fix is to repack **before** the KV cache is allocated (or stream the staging
+in slices), not to tune `--n-cpu-moe`.
+
+## 17. The actual bottleneck on this box is the disk
+
+While waiting on a 26 GB load, the volume under `/mnt/p100-data` measured:
+
+```
+sda: 24 r/s, 4.1 MB/s read, r_await 700 ms, rareq-sz 167 KB, %util 31
+sdb: 25 r/s, 8.2 MB/s read, r_await 34 ms
+```
+
+700 ms average read latency at 167 KB per request. SMART is clean — 0 reallocated, 0 pending,
+37 °C, 6,859 h — so it is not dying, it is just slow, and mmap turns that into a page-fault storm.
+
+Consequences, all measured here: a 26.5 GB load takes ~5 minutes; `llama-bench -p 0 -n 2` reports
+**0.22 tok/s** because decode is faulting weights in; the first sample of every benchmark arm runs at
+5–18 tok/s before settling at 34. That is also the mechanism behind the 246.9 s cold TTFT in §13.
+
+Faster storage would change the felt experience more than any remaining kernel work, and it is
+cheap: the model only has to be *read* once per session.
