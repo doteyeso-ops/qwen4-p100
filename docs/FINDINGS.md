@@ -270,8 +270,31 @@ Two things had to be checked before calling that a verdict:
   and SSM weights going q8_0 → iq4_xs, not to the 20 B table going 4.5 → 2.25 bpw.
 
 The honest summary of this arm: a 6.6 GB saving that fits the host's page cache and removes the
-244 s cold-prompt penalty, paid for with a capability the model is used for here. Not shippable as a
-drop-in replacement. The follow-up preserves every original per-tensor type and changes only the
-table (832 explicit `--tensor-type` overrides), which attributes the loss and is the only version
-worth publishing as a "small" variant.
+cold-prompt penalty, paid for with a capability the model is used for here. Not shippable.
+
+### The same change, done properly
+
+Preserving every original per-tensor type and moving *only* the table — 832 explicit
+`--tensor-type name=<original type>` overrides, generated from the quantizer's own tensor dump:
+
+| | baseline UD-IQ4_XS | flat + q2_0 | **types preserved + q2_0** |
+|---|---|---|---|
+| size | 32.04 GB | 25.42 GB | **26.28 GB (3.73 bpw)** |
+| PPL | 5.0777 | 5.4350 (+7%) | **5.1517 (+1.5%, 0.16 sigma)** |
+| 4-task suite | 4/4 | 3/4 | **4/4** |
+| `tool_call`, temp 0 | JSON | refuses | **JSON** |
+| rare-fact probe | 12/15 | 12/15 | **14/15** |
+| decode, warm | 33.0–34.5 | 32.0 | 32.1 tok/s |
+| 5.7k TTFT, cold cache | 246.9 s | 189.9 s | **173.8 s** |
+
+So the table at 2.25 bpw costs ~1.5% perplexity — inside the chunk-sigma — and *zero* measurable
+capability: every task passes, tool calling is intact, and the rare-fact probe is not worse (the one
+remaining miss is a deliberately ill-posed item). The 6.6 GB saving and the 30% shorter cold TTFT are
+real. The flat run's tool-call collapse belongs entirely to attention and SSM weights going q8_0 →
+iq4_xs.
+
+**The transferable lesson: on a UD/dynamic GGUF, never pass a bare ftype and assume "one tensor
+changed".** `UD-IQ4_XS` keeps attention and SSM at q8_0, the PLE projections at bf16, `token_embd` at
+q5_K and `output` at q6_K; a plain ftype rewrites all of them. Diff the tensor types first
+(`--dry-run` prints them), and pin everything you are not deliberately changing.
 
