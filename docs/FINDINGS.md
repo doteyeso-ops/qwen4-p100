@@ -7,6 +7,24 @@ Dell T3600: Xeon E5-1650 (6c/12t), 31 GB DDR3-1600, SATA SSD. Model: `Qwen4-35B-
 Where a number appears twice with different values, both runs are listed — repeatability on this
 card is ±1–3%, and single-run numbers are not evidence.
 
+## 0. Bench discipline (read this before trusting any number below)
+
+**Run each arm twice and report the second.** The first run after a cold page cache measures
+12.7 tok/s prefill and 4.5 tok/s decode at the *same* config that measures 342 and 34.4 warm — a 27x
+prefill difference that looks exactly like a broken flag. It produced three false leads in this log:
+
+| arm | first (cold) | warm |
+|---|---|---|
+| `-ub 256` | 12.7 pp / 6.2 tg | (the flag really is bad, but not by this much) |
+| `-t 6` | — | 34.4 tg at default, so the 5.9 was cold cache, not threads |
+| `-ot` control (after deleting 60 GB of model files) | 12.71 pp / 4.46 tg | **342.2 / 34.43**, then 341.2 / 34.32 |
+
+Anything that touches a 31 GB model on a 31 GB host evicts the cache. Either warm it (`cat
+model.gguf > /dev/null`, 20 GB fits) or discard the first run. One exception: the flash-attention
+comparison in §5 is trustworthy because both arms were run back-to-back in the same warm session and
+the difference is 35x — far outside this effect.
+
+
 ## 1. It does not fit, twice over
 
 The GGUF is 31 GB: a 20.5 GB transformer shard and an 11.5 GB shard holding **one tensor**,
