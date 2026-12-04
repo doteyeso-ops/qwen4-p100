@@ -1,0 +1,546 @@
+From b295b765187a3afa715811900c7192c8710e88f8 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 15:59:16 -0600
+Subject: [PATCH 1/9] ggml-cuda: bit-plane LUT GEMV for Q5_K on sm_60
+
+On cc 6.0 ggml_cuda_dp4a expands to 4 BFE + 4 XMAD + IADD and the Q5_K mmvq
+vec_dot spends another ~12 integer ops per 8 weights on nibble and high-bit
+extraction, which caps token generation well below the DRAM rate.
+
+Repack Q5_K once per tensor into a row-coalesced bit-plane layout of identical
+size (176 B per 256 weights) and replace the per-weight extract + int->float +
+DP4A emulation with shared-memory table lookups over groups of 8 weights.
+Quantisation math and the q8_1 activation quantisation are unchanged; the result
+matches the stock kernel to ~1e-6 and greedy decode is token-identical over 64
+tokens. Enabled only for cc==600, Q5_K, ncols_dst==1, >=4096 rows, and disabled
+by GGML_CUDA_NO_SM60_LUT=1 for A/B.
+
+Measured on LFM3-1.7B Q5_K_M: 118.7 -> 127.0 tok/s (1.07x), pp512 unchanged.
+---
+ ggml/src/ggml-cuda/mmvq.cu     |  70 ++++++
+ ggml/src/ggml-cuda/q5k-lut.cu  | 392 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/q5k-lut.cuh |  23 ++
+ 3 files changed, 485 insertions(+)
+ create mode 100644 ggml/src/ggml-cuda/q5k-lut.cu
+ create mode 100644 ggml/src/ggml-cuda/q5k-lut.cuh
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3549fbe..38d8f81 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -2,6 +2,10 @@
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
++#include "q5k-lut.cuh"
++
++#include <cmath>
++#include <vector>
+ 
+ #include <cstdint>
+ #include <type_traits>
+@@ -1662,11 +1666,77 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    static const bool mmvq_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (mmvq_timing && !ids) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    // sm_60 bit-plane LUT GEMV for Q5_K: token generation only, single channel, no fusion.
++    // The LUT only pays off once the matrix is big enough to amortise the table
++    // build and the extra zero-fill launch: measured 1.17-1.20x at 6144-7680 rows,
++    // 0.88x at 2048 rows and below (see the report).
++    if (!ids && fusion == nullptr && ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        src0->type == GGML_TYPE_Q5_K && ggml_is_contiguous(src0) && ne00 % QK_K == 0 && ne01 >= 4096 &&
++        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL &&
++        ggml_cuda_sm60_lut_available()) {
++        static const bool lut_check = getenv("GGML_CUDA_SM60_LUT_CHECK") != nullptr;
++        if (lut_check) {
++            float * ref = nullptr;
++            cudaMalloc(&ref, (size_t) ne01 * sizeof(float));
++            mul_mat_vec_q_switch_type(
++                src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
++                ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
++                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
++                ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
++            ggml_cuda_q5k_lut_mul_mat_vec(ctx, src0, src1_q8_1.get(), dst_d, ne00, ne01, stream);
++            cudaStreamSynchronize(stream);
++            std::vector<float> h_ref(ne01), h_lut(ne01);
++            cudaMemcpy(h_ref.data(), ref,       (size_t) ne01 * 4, cudaMemcpyDeviceToHost);
++            cudaMemcpy(h_lut.data(), dst_d,     (size_t) ne01 * 4, cudaMemcpyDeviceToHost);
++            double maxabs = 0.0, maxrel = 0.0, sum2 = 0.0;
++            int nbad = 0;
++            for (int64_t i = 0; i < ne01; ++i) {
++                const double a = h_ref[i], b = h_lut[i];
++                const double da = std::fabs(a - b);
++                maxabs = std::max(maxabs, da);
++                maxrel = std::max(maxrel, std::fabs(a) > 0 ? da / std::fabs(a) : da);
++                sum2 += da * da;
++                if (da > 1e-3 * (1.0 + std::fabs(a))) nbad++;
++            }
++            fprintf(stderr, "[lut-check] %-28s n=%lld maxabs=%.6g maxrel=%.3g rms=%.6g nbad=%d  ref[0]=%g lut[0]=%g ref[1]=%g lut[1]=%g\n",
++                    src0->name, (long long) ne01, maxabs, maxrel, std::sqrt(sum2 / ne01), nbad,
++                    h_ref[0], h_lut[0], h_ref[1], h_lut[1]);
++            cudaFree(ref);
++            return;
++        }
++        if (ggml_cuda_q5k_lut_mul_mat_vec(ctx, src0, src1_q8_1.get(), dst_d, ne00, ne01, stream)) {
++            return;
++        }
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
++
++    if (mmvq_timing && !ids && ncols_dst == 1) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = (double) ggml_nbytes(src0);
++            fprintf(stderr, "[stock-time] %-26s rows=%5lld nb=%lld  %7.3f ms  %6.1f GB/s\n",
++                    src0->name, (long long) ne01, (long long) (ne00 / QK_K), ms, ms > 0 ? bytes / ms / 1e6 : 0.0);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
+ }
+ 
+ void ggml_cuda_op_mul_mat_vec_q(
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+new file mode 100644
+index 0000000..f7c6da3
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -0,0 +1,392 @@
++// Bit-plane LUT GEMV for Q5_K on sm_60 (Tesla P100).
++//
++// Why: on cc 6.0 there is no IDP.4A, so ggml_cuda_dp4a expands to 4 BFE + 4 XMAD
++// + IADD and the Q5_K mmvq vec_dot additionally spends ~12 integer ops per 8
++// weights on nibble/high-bit extraction. Measured instruction roofline for the
++// stock kernel is ~277 GB/s of weights and it realises ~51% of it.
++//
++// Scheme (same idea as the standalone proof of concept in ~/p100-lut/gemv):
++// a weight group of 8 columns is bit-transposed into 5 plane bytes (one per bit
++// of the 5-bit q5_K code, MSB last). For plane b, byte bit p == bit b of weight p.
++// With a table over the 8 activations of the group,
++//     T[idx] = sum_{p in idx} x_p,
++// one lookup gives the sum of the selected activations, hence
++//     dot(group) = T[i0] + 2*T[i1] + 4*T[i2] + 8*T[i3] + 16*T[i4]
++// where i_b is plane b's byte. No int-to-float convert and no per-weight extract.
++// 256-entry tables (one per group of 8) are used because a 4-bit index table
++// needs twice as many shared-memory lookups per byte of weights.
++//
++// Layout of the repacked tensor (identical size to the source, 176 B per 256
++// weights per row) - transposed so that consecutive *rows* are contiguous, which
++// is what makes the 16 B-per-lane weight loads coalesce:
++//   W4[qg][row]  uint4   4 words, word g = planes 0..3 of group g  (16 B / 32 weights)
++//   W5[qg/4][row] uint4  4 words, word (qg%4) = plane 4 bytes of groups 0..3
++//   RS[sb][row]  uint4   dm (fp16 d, fp16 dmin) + the original 12 B scales
++//   nqg = ncols/32, nb = ncols/256.
++//
++// Only reached when: cc == 600, type == Q5_K, ncols_dst == 1, single channel, no
++// ids, and GGML_CUDA_NO_SM60_LUT is unset.
++
++#include "q5k-lut.cuh"
++#include "dequantize.cuh"
++
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <utility>
++
++#ifndef Q5K_LUT_LOADONLY
++#define Q5K_LUT_LOADONLY 0
++#endif
++
++#define Q5K_LUT_ROWS     256   // one row per thread
++#define Q5K_LUT_THREADS  256
++
++static bool sm60_lut_verbose() {
++    static const bool v = getenv("GGML_CUDA_SM60_LUT_VERBOSE") != nullptr;
++    return v;
++}
++
++// --------------------------------------------------------------------------
++// repack: Q5_K (row-major, 176 B blocks) -> bit-plane layout above
++// --------------------------------------------------------------------------
++__global__ static void q5k_lut_repack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    const int64_t nqg   = (int64_t) 8 * nb;
++    char * dst4 = dst;
++    char * dst5 = dst + nqg * nrows * 16;
++    char * dstR = dst5 + (nqg / 4) * nrows * 16;
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        const uint8_t * b  = (const uint8_t *) src + ((size_t) row * nb + sb) * sizeof(block_q5_K);
++        const uint8_t * qh = b + 16;           // high bit,    32 B
++        const uint8_t * qs = b + 16 + 32;      // low 4 bits, 128 B
++
++        uint4   a4[8];
++        uint32_t p4[8];
++
++        for (int s = 0; s < 8; ++s) {          // s = sub-block of 32 = one LUT group-of-32
++            const uint8_t * ql = qs + 32 * (s >> 1);
++            const int half = s & 1;
++
++            uint32_t w[4] = {0, 0, 0, 0};
++            uint32_t h    = 0;
++            for (int g = 0; g < 4; ++g) {
++                for (int p = 0; p < 8; ++p) {
++                    const int k = 8 * g + p;
++                    const uint8_t q = ql[k];
++                    const int v  = half ? (q >> 4) : (q & 0xF);
++                    const int hb = (qh[k] >> s) & 1;
++                    w[g] |= (uint32_t) ((v >> 0) & 1) << (0 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 1) & 1) << (1 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 2) & 1) << (2 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 3) & 1) << (3 * 8 + p);
++                    h    |= (uint32_t) hb            << (8 * g + p);
++                }
++            }
++            a4[s] = make_uint4(w[0], w[1], w[2], w[3]);
++            p4[s] = h;
++        }
++
++        const int64_t qg0 = (int64_t) sb * 8;
++        ((uint4 *) dst4)[(qg0 + 0) * nrows + row] = a4[0];
++        ((uint4 *) dst4)[(qg0 + 1) * nrows + row] = a4[1];
++        ((uint4 *) dst4)[(qg0 + 2) * nrows + row] = a4[2];
++        ((uint4 *) dst4)[(qg0 + 3) * nrows + row] = a4[3];
++        ((uint4 *) dst4)[(qg0 + 4) * nrows + row] = a4[4];
++        ((uint4 *) dst4)[(qg0 + 5) * nrows + row] = a4[5];
++        ((uint4 *) dst4)[(qg0 + 6) * nrows + row] = a4[6];
++        ((uint4 *) dst4)[(qg0 + 7) * nrows + row] = a4[7];
++
++        ((uint4 *) dst5)[(int64_t) (2 * sb + 0) * nrows + row] = make_uint4(p4[0], p4[1], p4[2], p4[3]);
++        ((uint4 *) dst5)[(int64_t) (2 * sb + 1) * nrows + row] = make_uint4(p4[4], p4[5], p4[6], p4[7]);
++
++        // dm (fp16 d, fp16 dmin) followed by the 12 B packed 6-bit scales/mins
++        ((uint4 *) dstR)[(int64_t) sb * nrows + row] = *((const uint4 *) b);
++    }
++}
++
++// --------------------------------------------------------------------------
++// matvec: one block = 256 rows x one 256-weight super-block of k
++// --------------------------------------------------------------------------
++// byte i of the 12-byte packed scales array, taken out of the three words that
++// carry it so that no local (stack) array is needed.
++static __device__ __forceinline__ unsigned lut_scale_byte(uint32_t y_, uint32_t z_, uint32_t w_, int i) {
++    const uint32_t src = i < 4 ? y_ : (i < 8 ? z_ : w_);
++    return (src >> (8 * (i & 3))) & 0xFFu;
++}
++
++// same decode as get_scale_min_k4() in dequantize.cuh
++static __device__ __forceinline__ void lut_scale_min(int j, uint32_t y_, uint32_t z_, uint32_t w_,
++                                                     unsigned & sc, unsigned & mn) {
++    if (j < 4) {
++        sc = lut_scale_byte(y_, z_, w_, j)     & 63u;
++        mn = lut_scale_byte(y_, z_, w_, j + 4) & 63u;
++    } else {
++        sc = (lut_scale_byte(y_, z_, w_, j + 4) & 0xFu) | ((lut_scale_byte(y_, z_, w_, j - 4) >> 6) << 4);
++        mn = (lut_scale_byte(y_, z_, w_, j + 4) >>   4) | ((lut_scale_byte(y_, z_, w_, j)     >> 6) << 4);
++    }
++}
++
++__global__ void __launch_bounds__(Q5K_LUT_THREADS, 2) q5k_lut_mv_kernel(
++        const char * __restrict__ lut,
++        const block_q8_1 * __restrict__ y,
++        float * __restrict__ dst,
++        const int nrows, const int nqg, const int nb) {
++
++    // tbl[g][idx] = sum of the 8 activations of group g selected by idx
++    // ab[g][h][j] = sum of the 4 activations of half-group (g,h) selected by j
++    __shared__ float tbl[4][256];
++    __shared__ float ab[4][2][16];
++
++    const int tid  = threadIdx.x;
++    const int sb   = blockIdx.y;
++    const int row  = blockIdx.x * Q5K_LUT_ROWS + tid;
++    const bool act = row < nrows;
++
++    const uint4 * W4 = (const uint4 *) lut;
++    const uint4 * W5 = (const uint4 *) (lut + (int64_t) nqg * nrows * 16);
++    const uint4 * RS = (const uint4 *) (lut + (int64_t) nqg * nrows * 16 + (int64_t) (nqg / 4) * nrows * 16);
++
++    // The whole super-block of this row lives in registers before the table loop
++    // starts: 176 B per lane, 11 loads issued back to back. That removes every
++    // DRAM stall from the loop body, which is what the barrier structure makes
++    // expensive (two __syncthreads per 32 weights).
++    uint4    w4[8];
++    uint4    w5[2];
++    uint4    res;
++    if (act) {
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            w4[s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
++        }
++        w5[0] = W5[(int64_t) (2 * sb + 0) * nrows + row];
++        w5[1] = W5[(int64_t) (2 * sb + 1) * nrows + row];
++        res   = RS[(int64_t) sb * nrows + row];
++    } else {
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            w4[s] = make_uint4(0, 0, 0, 0);
++        }
++        w5[0] = make_uint4(0, 0, 0, 0);
++        w5[1] = make_uint4(0, 0, 0, 0);
++        res   = make_uint4(0, 0, 0, 0);
++    }
++
++    // bytes 0..3 hold (fp16 d, fp16 dmin); bytes 4..15 the packed 6-bit scales/mins
++    const float d    = __half2float(__ushort_as_half((unsigned short) (res.x & 0xFFFFu)));
++    const float dmin = __half2float(__ushort_as_half((unsigned short) (res.x >> 16)));
++
++    const int qg_base = sb * 8;
++
++    // selector for the cheap half of the table build (threads < 128)
++    const int ag = tid >> 5, ah = (tid >> 4) & 1, aj = tid & 15;
++    const int jlo = tid & 15, jhi = tid >> 4;
++
++    float acc = 0.0f;
++
++    #pragma unroll
++    for (int s = 0; s < 8; ++s) {
++        const int qg = qg_base + s;
++
++        // ---- build: 128 threads x 16 subset sums, then 256 threads x 4 merges
++        if (tid < 128) {
++            const uint32_t xw = *(const uint32_t *) (y[qg].qs + 8 * ag + 4 * ah);
++            const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
++            const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
++            const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
++            const float x3 = (float) (int) (int8_t) ( xw >> 24);
++            ab[ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                             ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++        }
++        __syncthreads();
++        {
++            tbl[0][tid] = ab[0][0][jlo] + ab[0][1][jhi];
++            tbl[1][tid] = ab[1][0][jlo] + ab[1][1][jhi];
++            tbl[2][tid] = ab[2][0][jlo] + ab[2][1][jhi];
++            tbl[3][tid] = ab[3][0][jlo] + ab[3][1][jhi];
++        }
++        __syncthreads();
++
++        if (act) {
++            const uint32_t hw = (s & 3) == 0 ? w5[s >> 2].x : (s & 3) == 1 ? w5[s >> 2].y
++                              : (s & 3) == 2 ? w5[s >> 2].z : w5[s >> 2].w;
++
++            unsigned sc, mm;
++            lut_scale_min(s, res.y, res.z, res.w, sc, mm);
++            const float c1 = d    * (float) sc;
++            const float c2 = dmin * (float) mm;
++            const float d8 = __low2float(y[qg].ds);
++
++            const uint4    w = w4[s];
++            const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++            float dot = 0.0f;
++#if Q5K_LUT_LOADONLY
++            dot = (float) (int) (wg[0] ^ wg[1] ^ wg[2] ^ wg[3] ^ hw ^ (uint32_t) tbl[0][s]);
++            const float sx = 1.0f;
++#else
++            #pragma unroll
++            for (int g = 0; g < 4; ++g) {
++                const uint32_t v = wg[g];
++                dot = fmaf(16.0f, tbl[g][(hw >> (8 * g)) & 0xFF],
++                      fmaf( 8.0f, tbl[g][ v >> 24],
++                      fmaf( 4.0f, tbl[g][(v >> 16) & 0xFF],
++                      fmaf( 2.0f, tbl[g][(v >>  8) & 0xFF],
++                                   tbl[g][ v        & 0xFF] + dot))));
++            }
++            // T[255] is the sum of the 8 activations, so this is the group's sum of x
++            const float sx = (tbl[0][255] + tbl[1][255]) + (tbl[2][255] + tbl[3][255]);
++#endif
++
++            acc = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc);
++        }
++        // no barrier here: the next iteration's phase A only touches `ab`, and the
++        // barrier between its phase A and phase B orders the `tbl` rewrite after
++        // this iteration's reads.
++    }
++
++    // Each row is written by exactly nb blocks, so the partials go to a workspace
++    // with plain stores and a second kernel sums them in a fixed order. That keeps
++    // the whole op deterministic (atomicAdd ordering is not) at the same launch count.
++    if (act) {
++        dst[(int64_t) sb * nrows + row] = acc;
++    }
++}
++
++__global__ void q5k_lut_reduce_kernel(
++        const float * __restrict__ part, float * __restrict__ dst,
++        const int nrows, const int nb) {
++    const int row = blockIdx.x * blockDim.x + threadIdx.x;
++    if (row >= nrows) {
++        return;
++    }
++    float v = part[row];
++    for (int s = 1; s < nb; ++s) {
++        v += part[(int64_t) s * nrows + row];
++    }
++    dst[row] = v;
++}
++
++// --------------------------------------------------------------------------
++// host side: repacked buffer cache + launch
++// --------------------------------------------------------------------------
++static std::mutex g_lut_mutex;
++static std::map<std::pair<const void *, size_t>, void *> g_lut_cache;
++
++bool ggml_cuda_sm60_lut_available() {
++    static const bool avail = getenv("GGML_CUDA_NO_SM60_LUT") == nullptr;
++    return avail;
++}
++
++static const void * q5k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it != g_lut_cache.end()) {
++        return it->second;
++    }
++
++    // cudaMalloc during stream capture would abort the capture: let the caller fall back.
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    if (cap != cudaStreamCaptureStatusNone) {
++        if (sm60_lut_verbose()) {
++            fprintf(stderr, "[sm60-lut] capture in progress, skipping repack of %s\n", src0->name);
++        }
++        return nullptr;
++    }
++
++    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
++    const size_t nbytes_work = (size_t) nb * nrows * sizeof(float);
++    void * buf = nullptr;
++    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++        return nullptr;
++    }
++
++    const int64_t total = (int64_t) nrows * nb;
++    const int nthreads  = 256;
++    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    q5k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
++    if (cudaGetLastError() != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] repack kernel failed for %s, falling back\n", src0->name);
++        cudaFree(buf);
++        return nullptr;
++    }
++
++    if (sm60_lut_verbose()) {
++        fprintf(stderr, "[sm60-lut] repacked %s [%d x %d] -> %zu MB\n",
++                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
++    }
++
++    g_lut_cache[key] = buf;
++    return buf;
++}
++
++bool ggml_cuda_q5k_lut_mul_mat_vec(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++        float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream) {
++
++    const int nrows = (int) ne01;
++    const int nb    = (int) (ne00 / QK_K);
++    const int nqg   = nb * 8;
++
++    const char * lut = (const char *) q5k_lut_get(src0, nrows, nb, stream);
++    if (lut == nullptr) {
++        return false;
++    }
++
++    static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (lut_timing) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
++
++    const dim3 grid((unsigned) ((nrows + Q5K_LUT_ROWS - 1) / Q5K_LUT_ROWS), (unsigned) nb, 1);
++    q5k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
++        lut, (const block_q8_1 *) src1_q8_1, part, nrows, nqg, nb);
++    CUDA_CHECK(cudaGetLastError());
++
++    if (nb > 1) {
++        q5k_lut_reduce_kernel<<<(unsigned) ((nrows + 255) / 256), 256, 0, stream>>>(part, dst, nrows, nb);
++        CUDA_CHECK(cudaGetLastError());
++    } else {
++        CUDA_CHECK(cudaMemcpyAsync(dst, part, (size_t) nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++    }
++
++    if (lut_timing) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = (double) nrows * 176.0 * nb;
++            fprintf(stderr, "[lut-time] %-28s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s\n",
++                    src0->name, nrows, nb, ms, ms > 0 ? bytes / ms / 1e6 : 0.0);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
++
++    GGML_UNUSED(ctx);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+new file mode 100644
+index 0000000..3657494
+--- /dev/null
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -0,0 +1,23 @@
++#pragma once
++
++#include "common.cuh"
++
++// Bit-plane LUT 4/5-bit GEMV for Q5_K on compute capability 6.0 (P100).
++//
++// The LUT replaces the per-weight 4-bit extract + int->float convert + DP4A
++// emulation with shared-memory table lookups (see q5k-lut.cu for the scheme).
++// Weights are repacked once per model into a row-coalesced bit-plane layout of
++// identical size; the dot product math and the q8_1 activation quantization are
++// unchanged relative to vec_dot_q5_K_q8_1.
++
++struct ggml_backend_cuda_context;
++struct ggml_tensor;
++
++// False when GGML_CUDA_NO_SM60_LUT is set (stock path, used for A/B).
++bool ggml_cuda_sm60_lut_available();
++
++// Returns false (and touches nothing) if the repacked buffer cannot be created,
++// e.g. when the stream is being captured for CUDA graphs and no buffer exists yet.
++bool ggml_cuda_q5k_lut_mul_mat_vec(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++    float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);

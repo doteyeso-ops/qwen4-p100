@@ -1,0 +1,170 @@
+From b7132fae7e3c6764bff6493463425f73c7fc1c4e Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 16:23:49 -0600
+Subject: [PATCH 3/9] ggml-cuda: fuse the sm_60 LUT partial reduction into the
+ matvec kernel
+
+---
+ ggml/src/ggml-cuda/q5k-lut.cu | 82 ++++++++++++++++++++++-------------
+ 1 file changed, 53 insertions(+), 29 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index 88d165e..c12e6e6 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -64,6 +64,10 @@ static bool sm60_lut_verbose() {
+     return v;
+ }
+ 
++static int q5k_lut_nblocks(int nrows) {
++    return (nrows + Q5K_LUT_ROWS - 1) / Q5K_LUT_ROWS;
++}
++
+ // --------------------------------------------------------------------------
+ // repack: Q5_K (row-major, 176 B blocks) -> bit-plane layout above
+ // --------------------------------------------------------------------------
+@@ -155,6 +159,8 @@ q5k_lut_mv_kernel(
+         const char * __restrict__ lut,
+         const block_q8_1 * __restrict__ y,
+         float * __restrict__ dst,
++        float * __restrict__ part,
++        int * __restrict__ cnt,
+         const int nrows, const int nqg, const int nb) {
+ 
+     // tbl[b][c][g][idx] = sum of the 8 activations of group g of batched sub-block b
+@@ -214,9 +220,10 @@ q5k_lut_mv_kernel(
+ 
+     const int qg_base = sb * 8;
+ 
+-    // selector for the cheap half of the table build
+-    const int bb  = Q5K_LUT_BATCH == 1 ? 0 : (tb >> 7);
+-    const int t2  = Q5K_LUT_BATCH == 1 ? tb : (tb & 127);
++    // selector for the cheap half of the table build: two thread groups of 128
++    // lanes, group bb builds sub-blocks bb, bb+2, ... of each batch
++    const int bb  = tb >> 7;
++    const int t2  = tb & 127;
+     const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
+     const int jlo = tb & 15, jhi = tb >> 4;
+     const int cp  = tid & (Q5K_LUT_COPIES - 1);
+@@ -230,14 +237,15 @@ q5k_lut_mv_kernel(
+     #pragma unroll
+     for (int s0 = 0; s0 < 8; s0 += Q5K_LUT_BATCH) {
+         // ---- phase A: 128 lanes per sub-block x 16 subset sums
+-        if (Q5K_LUT_BATCH > 1 || t2 < 128) {
+-            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + bb].qs + 8 * ag + 4 * ah);
++        #pragma unroll
++        for (int k = bb; k < Q5K_LUT_BATCH; k += 2) {
++            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + k].qs + 8 * ag + 4 * ah);
+             const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
+             const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
+             const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
+             const float x3 = (float) (int) (int8_t) ( xw >> 24);
+-            ab[bb][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
+-                                 ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++            ab[k][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
+         }
+         __syncthreads();
+ 
+@@ -298,29 +306,43 @@ q5k_lut_mv_kernel(
+     }
+ 
+     // Each row is written by exactly nb blocks, so the partials go to a workspace
+-    // with plain stores and a second kernel sums them in a fixed order. That keeps
+-    // the whole op deterministic (atomicAdd ordering is not) at the same launch count.
++    // and one block per row group sums them in a fixed order: deterministic
++    // (atomicAdd ordering is not) and no second kernel launch. The last block to
++    // arrive at a row group does the sum, using a ticket counter that it resets
++    // for the next launch.
+     #pragma unroll
+     for (int r = 0; r < Q5K_LUT_RPL; ++r) {
+         const int row = row0 + r * Q5K_LUT_THREADS;
+         if (act[r]) {
+-            dst[(int64_t) sb * nrows + row] = acc[r];
++            part[(int64_t) sb * nrows + row] = acc[r];
+         }
+     }
+-}
+ 
+-__global__ void q5k_lut_reduce_kernel(
+-        const float * __restrict__ part, float * __restrict__ dst,
+-        const int nrows, const int nb) {
+-    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+-    if (row >= nrows) {
+-        return;
+-    }
+-    float v = part[row];
+-    for (int s = 1; s < nb; ++s) {
+-        v += part[(int64_t) s * nrows + row];
++    if (nb > 1) {
++        __shared__ int s_last;
++        __threadfence();
++        if (tid == 0) {
++            const int prev = atomicAdd(&cnt[blockIdx.x], 1);
++            s_last = (prev == nb - 1) ? 1 : 0;
++            if (s_last) {
++                cnt[blockIdx.x] = 0;   // reset for the next launch
++            }
++        }
++        __syncthreads();
++        if (s_last) {
++            float * out = dst + (int64_t) blockIdx.x * Q5K_LUT_ROWS;
++            const int n = min(Q5K_LUT_ROWS, nrows - blockIdx.x * Q5K_LUT_ROWS);
++            for (int i = tid; i < n; i += Q5K_LUT_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q5K_LUT_ROWS + i;
++                float v = part[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += part[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
+     }
+-    dst[row] = v;
+ }
+ 
+ // --------------------------------------------------------------------------
+@@ -355,13 +377,17 @@ static const void * q5k_lut_get(const ggml_tensor * src0, int nrows, int nb, cud
+     }
+ 
+     const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
+-    const size_t nbytes_work = (size_t) nb * nrows * sizeof(float);
++    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
++                               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int);
+     void * buf = nullptr;
+     if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
+         cudaGetLastError();
+         fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
+         return nullptr;
+     }
++    // the arrival-ticket counters must start at zero
++    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
++               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int));
+ 
+     const int64_t total = (int64_t) nrows * nb;
+     const int nthreads  = 256;
+@@ -406,19 +432,17 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     }
+ 
+     float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
++    int   * cnt  = (int *) (part + (size_t) nb * nrows);
+ 
+-    const dim3 grid((unsigned) ((nrows + Q5K_LUT_ROWS - 1) / Q5K_LUT_ROWS), (unsigned) nb, 1);
++    const dim3 grid((unsigned) q5k_lut_nblocks(nrows), (unsigned) nb, 1);
+     q5k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
+-        lut, (const block_q8_1 *) src1_q8_1, part, nrows, nqg, nb);
++        lut, (const block_q8_1 *) src1_q8_1, dst, part, cnt, nrows, nqg, nb);
+     CUDA_CHECK(cudaGetLastError());
+     if (lut_timing) {
+         cudaEventRecord(evm, stream);
+     }
+ 
+-    if (nb > 1) {
+-        q5k_lut_reduce_kernel<<<(unsigned) ((nrows + 255) / 256), 256, 0, stream>>>(part, dst, nrows, nb);
+-        CUDA_CHECK(cudaGetLastError());
+-    } else {
++    if (nb == 1) {
+         CUDA_CHECK(cudaMemcpyAsync(dst, part, (size_t) nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+     }
+ 

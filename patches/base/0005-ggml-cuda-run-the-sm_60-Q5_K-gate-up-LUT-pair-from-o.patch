@@ -1,0 +1,646 @@
+From 756937ce2979bef1f7e0ff687f58477ce7388efa Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 19:09:54 -0600
+Subject: [PATCH 5/9] ggml-cuda: run the sm_60 Q5_K gate/up LUT pair from one
+ launch
+
+Every matvec on cc 6.0 is its own kernel launch, and ~16 us of a 45 us
+7680x2048 Q5_K matvec is DRAM pipeline ramp at the launch boundary. The
+gate and up matvecs of a gated FFN also read the same activation vector,
+so their 256-entry activation tables are identical.
+
+q5k_lut_mv_pair_kernel doubles the block to 512 threads: the low half owns
+rows of ffn_gate, the high half rows of ffn_up. Each thread still holds one
+super-block of weights in registers and the block count halves, so threads,
+rows in flight per SM and the register budget (64/thread) are unchanged;
+the table build is split twice as finely rather than duplicated. Only the
+launch is fused - both dst tensors are written and the GLU node still runs,
+so the graph topology and every single-matrix result are untouched.
+
+Fused at the ggml_cuda_try_fuse() MUL_MAT/MUL_MAT/GLU pattern, cc == 600,
+Q5_K, ncols_dst == 1, both dst F32 and contiguous, both weights distinct
+buffers of equal shape. Disabled by GGML_CUDA_NO_SM60_FUSE (also off when
+either GGML_CUDA_NO_SM60_LUT or GGML_CUDA_NO_SM60_LUT_Q5K is set).
+
+Also fixes a pre-existing race in q5k_lut_mv_kernel: the __threadfence()
+before the arrival ticket only orders the calling thread's stores, so the
+last block could reduce partials another block had not published yet. The
+missing block barrier made the single-matrix LUT result vary run to run
+(two distinct 96-token transcripts at --temp 0); with it the output is
+reproducible and matches the pair kernel.
+
+Verified on LFM3-1.7B-Q5_K_M, P100, pp512/tg64 -r 6, two bracketed rounds:
+118.78 -> 141.80 (LUT) -> 145.73 tok/s (LUT+fusion), i.e. +19.4% then
++22.7% vs stock and +2.8% for the fusion alone. GGML_CUDA_SM60_FUSE_CHECK=1
+diffs the pair launch against the two single launches: bitdiff 0/7680 over
+all 48 tensors.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  60 +++++
+ ggml/src/ggml-cuda/mmvq.cu      |  46 ++++
+ ggml/src/ggml-cuda/mmvq.cuh     |   7 +
+ ggml/src/ggml-cuda/q5k-lut.cu   | 386 ++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/q5k-lut.cuh  |  13 ++
+ 5 files changed, 512 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 9116830..4c69405 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -45,6 +45,7 @@
+ #include "ggml-cuda/pool2d.cuh"
+ #include "ggml-cuda/pool1d.cuh"
+ #include "ggml-cuda/quantize.cuh"
++#include "ggml-cuda/q5k-lut.cuh"
+ #include "ggml-cuda/rope.cuh"
+ #include "ggml-cuda/roll.cuh"
+ #include "ggml-cuda/scale.cuh"
+@@ -2367,6 +2368,51 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
+     return use_mul_mat_vec_q;
+ }
+ 
++// sm_60 Q5_K gate/up pair: both matvecs of a gated FFN from one launch.
++//
++// This is deliberately *not* the turing+ MMQ/MMVQ fusion: that one replaces the two
++// MUL_MATs and the GLU with a single kernel writing the GLU output, and it needs an
++// MMA accumulator layout. Here both dst tensors are still written, each holding
++// bit-identical results to the single-matrix launch, and the GLU node runs
++// unchanged - the only thing removed is one kernel launch (and half the table
++// builds), which is what this card is bound by.
++static bool ggml_cuda_should_fuse_sm60_lut_pair(const ggml_tensor * a, const ggml_tensor * b) {
++    static const bool fuse_off    = getenv("GGML_CUDA_NO_SM60_FUSE") != nullptr;
++    static const bool q5k_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q5K") != nullptr;
++
++    // cc == 600 only: the launch-bound regime this pays off in.
++    const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
++    if (fuse_off || q5k_lut_off || cc != GGML_CUDA_CC_PASCAL || !ggml_cuda_sm60_lut_available()) {
++        return false;
++    }
++
++    // Two distinct weight matrices: the pair kernel gives each one its own arrival
++    // ticket, so sharing a buffer would break the reduction.
++    if (a->src[0]->data == b->src[0]->data) {
++        return false;
++    }
++
++    for (const ggml_tensor * n : { a, b }) {
++        const ggml_tensor * w = n->src[0];
++        const ggml_tensor * x = n->src[1];
++        // Same preconditions as the single-matrix LUT dispatch in mmvq.cu.
++        if (n->op != GGML_OP_MUL_MAT || n->src[2] != nullptr) return false;
++        if (w->type != GGML_TYPE_Q5_K || !ggml_is_contiguous(w)) return false;
++        if (w->ne[0] % QK_K != 0 || w->ne[1] < 4096) return false;
++        if (w->ne[2] != 1 || w->ne[3] != 1) return false;
++        // ncols_dst == 1, single channel, F32 in and out, contiguous dst.
++        if (x->type != GGML_TYPE_F32 || x->ne[1] != 1 || x->ne[2] != 1 || x->ne[3] != 1) return false;
++        if (n->type != GGML_TYPE_F32 || !ggml_is_contiguous(n)) return false;
++        if (n->ne[1] != 1 || n->ne[2] != 1 || n->ne[3] != 1) return false;
++    }
++
++    // Same activation vector, same shape on both sides (the shared q8_1 row and the
++    // shared tables require it).
++    if (a->src[1] != b->src[1]) return false;
++
++    return true;
++}
++
+ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_idx, int shared_idx) {
+     if (routed_idx + 2 >= graph->n_nodes || shared_idx + 2 >= graph->n_nodes || shared_idx < routed_idx + 3) {
+         return false;
+@@ -4524,6 +4570,20 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    // sm_60 Q5_K: gate/up pair of a gated FFN from one launch. Both dst tensors are
++    // written and the GLU node still runs, so only the second MUL_MAT is consumed.
++    if (node->op == GGML_OP_MUL_MAT && i + 2 < cgraph->n_nodes &&
++            cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
++        ggml_tensor * n1  = cgraph->nodes[i + 1];
++        ggml_tensor * glu = cgraph->nodes[i + 2];
++        const bool pair = (glu->src[0] == node && glu->src[1] == n1) ||
++                          (glu->src[0] == n1   && glu->src[1] == node);
++        if (pair && ggml_cuda_should_fuse_sm60_lut_pair(node, n1) &&
++                ggml_cuda_mul_mat_vec_q_pair(*cuda_ctx, node, n1)) {
++            return 1;
++        }
++    }
++
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index d144bb9..63ffd2b 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1753,6 +1753,52 @@ void ggml_cuda_mul_mat_vec_q(
+     }
+ }
+ 
++// sm_60 Q5_K: the gate and up matvecs of one FFN read the same activation vector,
++// so on a card where every launch costs ~16 us of DRAM pipeline ramp they can share
++// one launch and one set of activation tables. Only the launch is fused: both dst
++// tensors are written and the GLU node still runs separately, so the graph is
++// unchanged. Returns false (having launched nothing) when the pair cannot be run,
++// in which case the caller must dispatch both nodes normally.
++bool ggml_cuda_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b) {
++    const ggml_tensor * src0_a = a->src[0];
++    const ggml_tensor * src0_b = b->src[0];
++    const ggml_tensor * src1   = a->src[1];
++
++    cudaStream_t stream = ctx.stream();
++
++    if (!ggml_cuda_q5k_lut_pair_possible(src0_a, src0_b, stream)) {
++        return false;
++    }
++
++    const int64_t ne00 = src0_a->ne[0];
++    const int64_t ne01 = src0_a->ne[1];
++    const int64_t ne10 = src1->ne[0];
++
++    GGML_ASSERT(src0_b->ne[0] == ne00 && src0_b->ne[1] == ne01);
++    GGML_ASSERT(src1->ne[1] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1);
++
++    const size_t ts_src1      = ggml_type_size(src1->type);
++    const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
++    const int64_t s11 = src1->nb[1] / ts_src1;
++    const int64_t s12 = src1->nb[2] / ts_src1;
++    const int64_t s13 = src1->nb[3] / ts_src1;
++
++    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne10_padded * sizeof(block_q8_1) / QK8_1);
++    quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), src0_a->type,
++                           ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
++
++    if (ggml_cuda_q5k_lut_pair_mul_mat_vec(ctx, src0_a, src0_b, src1_q8_1.get(),
++                                          (float *) a->data, (float *) b->data, ne00, ne01, stream)) {
++        return true;
++    }
++
++    // The repacked buffer could not be created after all (malloc failure): finish
++    // both matvecs here so the caller can still skip the second node.
++    ggml_cuda_mul_mat_vec_q(ctx, src0_a, src1, nullptr, a, nullptr);
++    ggml_cuda_mul_mat_vec_q(ctx, src0_b, src1, nullptr, b, nullptr);
++    return true;
++}
++
+ void ggml_cuda_op_mul_mat_vec_q(
+     ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 5605bf7..9b94d7c 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -16,3 +16,10 @@ void ggml_cuda_op_mul_mat_vec_q(
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
+     const char * src1_ddq_i, float * dst_dd_i, const int64_t row_low, const int64_t row_high, const int64_t src1_ncols,
+     const int64_t src1_padded_row_size, cudaStream_t stream);
++
++// sm_60: run the two MUL_MATs of a gated FFN (the gate/up pair, same activation)
++// from one Q5_K LUT launch. `a` and `b` are the MUL_MAT nodes themselves, so their
++// `data` is the destination. Returns true when both nodes have been computed and
++// the caller may skip the second one; false means nothing was launched and both
++// nodes must be dispatched normally.
++bool ggml_cuda_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor * a, ggml_tensor * b);
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index 925bead..9456001 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -25,12 +25,15 @@
+ #include "dequantize.cuh"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
+ #include <mutex>
++#include <tuple>
+ #include <utility>
++#include <vector>
+ 
+ // Rows handled per lane: the shared 256-entry tables are built once per block and
+ // amortised over THREADS * RPL rows, so this divides the per-output build cost.
+@@ -321,6 +324,10 @@ q5k_lut_mv_kernel(
+     if (nb > 1) {
+         __shared__ int s_last;
+         __threadfence();
++        // The fence only orders the calling thread's stores, so the block barrier is
++        // required before thread 0 signals arrival - without it the last block can
++        // sum partials that another block has not published yet.
++        __syncthreads();
+         if (tid == 0) {
+             const int prev = atomicAdd(&cnt[blockIdx.x], 1);
+             s_last = (prev == nb - 1) ? 1 : 0;
+@@ -345,6 +352,252 @@ q5k_lut_mv_kernel(
+     }
+ }
+ 
++// --------------------------------------------------------------------------
++// pair matvec: one launch covers the gate and up matrices of a gated FFN
++// --------------------------------------------------------------------------
++// The two MUL_MATs of a gated FFN (ffn_gate, ffn_up) read the *same* activation
++// vector, so the 256-entry activation tables are identical for both. On cc 6.0
++// each matvec is its own launch and the measured cost of that boundary is ~8-16 us
++// of DRAM pipeline ramp, which for a 7680x2048 Q5_K matvec is a large fraction of
++// its 45 us budget.
++//
++// The block is twice as wide: threads [0, THREADS) own rows of matrix A, threads
++// [THREADS, 2*THREADS) own rows of matrix B. Each thread still holds exactly one
++// super-block of weights in registers, so the register budget, the grid shape and
++// the number of rows in flight per SM are unchanged relative to the single-matrix
++// kernel (pair block = 2x threads, 1/2 the blocks per SM = the same 1024 threads
++// and 1024 rows per SM). What disappears is half of the table builds and one of
++// the two launches. The table build is not duplicated either - it is split twice
++// as finely across the wider block.
++//
++// Only the gate/up pair is fused; the GLU node, both dst tensors and the graph
++// topology are untouched, so graph semantics are unchanged.
++#define Q5K_LUT_PAIR_THREADS (2 * Q5K_LUT_THREADS)
++// Blocks/SM halves as the block doubles, keeping threads (and rows) per SM fixed.
++#define Q5K_LUT_PAIR_MINB    ((Q5K_LUT_MINB / 2) > 0 ? (Q5K_LUT_MINB / 2) : 1)
++// 128-lane table-build groups available in the pair block (phase A sub-blocks).
++#define Q5K_LUT_PAIR_BUILDG  (Q5K_LUT_PAIR_THREADS / 128)
++
++static_assert(Q5K_LUT_THREADS == Q5K_LUT_TBLT, "pair kernel assumes one build worker per in-block row");
++
++__global__ void __launch_bounds__(Q5K_LUT_PAIR_THREADS, Q5K_LUT_PAIR_MINB)
++q5k_lut_mv_pair_kernel(
++        const char * __restrict__ lutA,
++        const char * __restrict__ lutB,
++        const block_q8_1 * __restrict__ y,
++        float * __restrict__ dstA,
++        float * __restrict__ dstB,
++        float * __restrict__ partA,
++        float * __restrict__ partB,
++        int   * __restrict__ cntA,
++        int   * __restrict__ cntB,
++        const int nrows, const int nqg, const int nb) {
++
++    __shared__ float tbl[Q5K_LUT_BATCH][Q5K_LUT_COPIES][4][Q5K_LUT_TBLP];
++    __shared__ float ab [Q5K_LUT_BATCH][4][2][16];
++
++    const int tid  = threadIdx.x;
++    const int rb   = tid / Q5K_LUT_THREADS;              // 0 -> matrix A, 1 -> matrix B
++    const int tb   = tid & (Q5K_LUT_TBLT - 1);           // in-block row, table-build worker
++    const int sb   = blockIdx.y;
++    const int row0 = blockIdx.x * Q5K_LUT_ROWS + tb;
++
++    // Matrix A owns the low half of the block, matrix B the high half. lut/part
++    // follow the owning matrix; the arrival ticket and the write-back below need
++    // both sides explicitly, so dst/cnt are not aliased here.
++    const char * lut  = rb ? lutB  : lutA;
++    float      * part = rb ? partB : partA;
++
++    const uint4 * W4 = (const uint4 *) lut;
++    const uint4 * W5 = (const uint4 *) (lut + (int64_t) nqg * nrows * 16);
++    const uint4 * RS = (const uint4 *) (lut + (int64_t) nqg * nrows * 16 + (int64_t) (nqg / 4) * nrows * 16);
++
++    uint4    w4[Q5K_LUT_RPL][8];
++    uint4    w5[Q5K_LUT_RPL][2];
++    uint4    res[Q5K_LUT_RPL];
++    bool     act[Q5K_LUT_RPL];
++
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q5K_LUT_THREADS;
++        act[r] = row < nrows;
++        if (act[r]) {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
++            }
++            w5[r][0] = W5[(int64_t) (2 * sb + 0) * nrows + row];
++            w5[r][1] = W5[(int64_t) (2 * sb + 1) * nrows + row];
++            res[r]   = RS[(int64_t) sb * nrows + row];
++        } else {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = make_uint4(0, 0, 0, 0);
++            }
++            w5[r][0] = make_uint4(0, 0, 0, 0);
++            w5[r][1] = make_uint4(0, 0, 0, 0);
++            res[r]   = make_uint4(0, 0, 0, 0);
++        }
++    }
++
++    float d   [Q5K_LUT_RPL];
++    float dmin[Q5K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        d[r]    = __half2float(__ushort_as_half((unsigned short) (res[r].x & 0xFFFFu)));
++        dmin[r] = __half2float(__ushort_as_half((unsigned short) (res[r].x >> 16)));
++    }
++
++    const int qg_base = sb * 8;
++
++    // The wider block takes twice as many 128-lane build groups, so phase A covers
++    // Q5K_LUT_PAIR_BUILDG sub-blocks per pass and phase B splits the batch parity
++    // between the two matrix halves. Both halves write the same values, so the
++    // tables stay identical for matrix A and matrix B.
++    const int gidx = tid >> 7;                    // 0..PAIR_BUILDG-1, phase A sub-block group
++    const int t2   = tid & 127;
++    const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
++    const int jlo = tb & 15, jhi = tb >> 4;
++    const int jj  = tid >> 8;                     // 0..1, phase B sub-block parity
++    const int cp  = tid & (Q5K_LUT_COPIES - 1);
++
++    float acc[Q5K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        acc[r] = 0.0f;
++    }
++
++    #pragma unroll
++    for (int s0 = 0; s0 < 8; s0 += Q5K_LUT_BATCH) {
++        // ---- phase A: 128 lanes per sub-block x 16 subset sums
++        #pragma unroll
++        for (int k = gidx; k < Q5K_LUT_BATCH; k += Q5K_LUT_PAIR_BUILDG) {
++            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + k].qs + 8 * ag + 4 * ah);
++            const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
++            const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
++            const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
++            const float x3 = (float) (int) (int8_t) ( xw >> 24);
++            ab[k][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++        }
++        __syncthreads();
++
++        // ---- phase B: 4 merges per sub-block
++        #pragma unroll
++        for (int j = jj; j < Q5K_LUT_BATCH; j += 2) {
++            const float v0 = ab[j][0][0][jlo] + ab[j][0][1][jhi];
++            const float v1 = ab[j][1][0][jlo] + ab[j][1][1][jhi];
++            const float v2 = ab[j][2][0][jlo] + ab[j][2][1][jhi];
++            const float v3 = ab[j][3][0][jlo] + ab[j][3][1][jhi];
++            #pragma unroll
++            for (int c = 0; c < Q5K_LUT_COPIES; ++c) {
++                tbl[j][c][0][tb] = v0;
++                tbl[j][c][1][tb] = v1;
++                tbl[j][c][2][tb] = v2;
++                tbl[j][c][3][tb] = v3;
++            }
++        }
++        __syncthreads();
++
++        // ---- dot products for the batch
++        #pragma unroll
++        for (int j = 0; j < Q5K_LUT_BATCH; ++j) {
++            const int s  = s0 + j;
++            const int qg = qg_base + s;
++            const float d8 = __low2float(y[qg].ds);
++            #pragma unroll
++            for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++                if (act[r]) {
++                    const uint32_t hw = (s & 3) == 0 ? w5[r][s >> 2].x : (s & 3) == 1 ? w5[r][s >> 2].y
++                                      : (s & 3) == 2 ? w5[r][s >> 2].z : w5[r][s >> 2].w;
++
++                    unsigned sc, mm;
++                    lut_scale_min(s, res[r].y, res[r].z, res[r].w, sc, mm);
++                    const float c1 = d[r]    * (float) sc;
++                    const float c2 = dmin[r] * (float) mm;
++
++                    const uint4    w = w4[r][s];
++                    const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++                    float dot = 0.0f;
++                    #pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        const uint32_t v = wg[g];
++                        dot = fmaf(16.0f, tbl[j][cp][g][(hw >> (8 * g)) & 0xFF],
++                              fmaf( 8.0f, tbl[j][cp][g][ v >> 24],
++                              fmaf( 4.0f, tbl[j][cp][g][(v >> 16) & 0xFF],
++                              fmaf( 2.0f, tbl[j][cp][g][(v >>  8) & 0xFF],
++                                           tbl[j][cp][g][ v        & 0xFF] + dot))));
++                    }
++                    const float sx = (tbl[j][cp][0][255] + tbl[j][cp][1][255]) +
++                                     (tbl[j][cp][2][255] + tbl[j][cp][3][255]);
++
++                    acc[r] = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc[r]);
++                }
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q5K_LUT_THREADS;
++        if (act[r]) {
++            part[(int64_t) sb * nrows + row] = acc[r];
++        }
++    }
++
++    // One arrival ticket per matrix: the last block at a row group sums the
++    // partials for its own matrix only. The two counters live in two separate
++    // repacked buffers, so they cannot alias.
++    __shared__ int s_lastA;
++    __shared__ int s_lastB;
++    __threadfence();
++    // See the single-matrix kernel: the barrier must sit between the per-thread
++    // fences and the arrival ticket, otherwise the last block can reduce partials
++    // that are not visible yet.
++    __syncthreads();
++    if (tid == 0) {
++        const int prevA = atomicAdd(&cntA[blockIdx.x], 1);
++        s_lastA = (prevA == nb - 1) ? 1 : 0;
++        if (s_lastA) {
++            cntA[blockIdx.x] = 0;
++        }
++        const int prevB = atomicAdd(&cntB[blockIdx.x], 1);
++        s_lastB = (prevB == nb - 1) ? 1 : 0;
++        if (s_lastB) {
++            cntB[blockIdx.x] = 0;
++        }
++    }
++    __syncthreads();
++
++    if (s_lastA || s_lastB) {
++        const int n = min(Q5K_LUT_ROWS, nrows - blockIdx.x * Q5K_LUT_ROWS);
++        if (s_lastA) {
++            float * out = dstA + (int64_t) blockIdx.x * Q5K_LUT_ROWS;
++            for (int i = tid; i < n; i += Q5K_LUT_PAIR_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q5K_LUT_ROWS + i;
++                float v = partA[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += partA[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
++        if (s_lastB) {
++            float * out = dstB + (int64_t) blockIdx.x * Q5K_LUT_ROWS;
++            for (int i = tid; i < n; i += Q5K_LUT_PAIR_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q5K_LUT_ROWS + i;
++                float v = partB[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += partB[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
++    }
++}
++
+ // --------------------------------------------------------------------------
+ // host side: repacked buffer cache + launch
+ // --------------------------------------------------------------------------
+@@ -469,6 +722,139 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     return true;
+ }
+ 
++// True when the pair launch can be issued without a chance of having to bail out
++// afterwards: both repacked buffers are already in the cache, or no stream capture
++// is in flight so the repack may allocate. Used by the fusion site so that it only
++// takes ownership of the second node when the fused launch will really happen.
++bool ggml_cuda_q5k_lut_pair_possible(const ggml_tensor * src0_a, const ggml_tensor * src0_b, cudaStream_t stream) {
++    if (src0_a->ne[0] != src0_b->ne[0] || src0_a->ne[1] != src0_b->ne[1]) {
++        return false;
++    }
++    if (src0_a->ne[0] / QK_K <= 1) {
++        return false;
++    }
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++    const std::pair<const void *, size_t> ka((const void *) src0_a->data, (size_t) ggml_nbytes(src0_a));
++    const std::pair<const void *, size_t> kb((const void *) src0_b->data, (size_t) ggml_nbytes(src0_b));
++    if (g_lut_cache.count(ka) != 0 && g_lut_cache.count(kb) != 0) {
++        return true;
++    }
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    return cap == cudaStreamCaptureStatusNone;
++}
++
++// Two Q5_K matvecs (the gate/up pair of one FFN) in a single launch. Both read
++// the same activation vector, so they share one q8_1 quantisation and one set of
++// shared-memory tables. Returns false, having launched nothing, if either
++// repacked buffer is unavailable.
++bool ggml_cuda_q5k_lut_pair_mul_mat_vec(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0_a, const ggml_tensor * src0_b,
++        const char * src1_q8_1, float * dst_a, float * dst_b,
++        int64_t ne00, int64_t ne01, cudaStream_t stream) {
++
++    const int nrows = (int) ne01;
++    const int nb    = (int) (ne00 / QK_K);
++    const int nqg   = nb * 8;
++
++    // nb == 1 takes a separate memcpy write-back; not the shape any gate/up pair
++    // has (ne00 >= 4096), so keep the pair path on the ticket reduction only.
++    if (nb <= 1 || (int) src0_b->ne[1] != nrows) {
++        return false;
++    }
++
++    const char * lut_a = (const char *) q5k_lut_get(src0_a, nrows, nb, stream);
++    if (lut_a == nullptr) {
++        return false;
++    }
++    const char * lut_b = (const char *) q5k_lut_get(src0_b, nrows, nb, stream);
++    if (lut_b == nullptr) {
++        return false;
++    }
++
++    static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (lut_timing) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    float * part_a = (float *) ((char *) lut_a + (size_t) ggml_nbytes(src0_a));
++    int   * cnt_a  = (int *) (part_a + (size_t) nb * nrows);
++    float * part_b = (float *) ((char *) lut_b + (size_t) ggml_nbytes(src0_b));
++    int   * cnt_b  = (int *) (part_b + (size_t) nb * nrows);
++
++    // Debug: produce the two single-matrix results first and diff the pair launch
++    // against them. Bit equality is expected - the pair kernel runs the same table
++    // build, the same dot product and the same partial reduction order, only the
++    // launch and the table build are shared.
++    static const bool fuse_check = getenv("GGML_CUDA_SM60_FUSE_CHECK") != nullptr;
++    float * ref_a = nullptr;
++    float * ref_b = nullptr;
++    if (fuse_check) {
++        if (cudaMalloc(&ref_a, (size_t) nrows * sizeof(float)) != cudaSuccess ||
++            cudaMalloc(&ref_b, (size_t) nrows * sizeof(float)) != cudaSuccess) {
++            cudaGetLastError();
++            cudaFree(ref_a);
++            cudaFree(ref_b);
++            return false;
++        }
++        ggml_cuda_q5k_lut_mul_mat_vec(ctx, src0_a, src1_q8_1, ref_a, ne00, ne01, stream);
++        ggml_cuda_q5k_lut_mul_mat_vec(ctx, src0_b, src1_q8_1, ref_b, ne00, ne01, stream);
++    }
++
++    const dim3 grid((unsigned) q5k_lut_nblocks(nrows), (unsigned) nb, 1);
++    q5k_lut_mv_pair_kernel<<<grid, Q5K_LUT_PAIR_THREADS, 0, stream>>>(
++        lut_a, lut_b, (const block_q8_1 *) src1_q8_1, dst_a, dst_b,
++        part_a, part_b, cnt_a, cnt_b, nrows, nqg, nb);
++    CUDA_CHECK(cudaGetLastError());
++
++    if (fuse_check) {
++        CUDA_CHECK(cudaStreamSynchronize(stream));
++        std::vector<float> ra(nrows), rb(nrows), da(nrows), db(nrows);
++        CUDA_CHECK(cudaMemcpy(ra.data(), ref_a, (size_t) nrows * 4, cudaMemcpyDeviceToHost));
++        CUDA_CHECK(cudaMemcpy(rb.data(), ref_b, (size_t) nrows * 4, cudaMemcpyDeviceToHost));
++        CUDA_CHECK(cudaMemcpy(da.data(), dst_a, (size_t) nrows * 4, cudaMemcpyDeviceToHost));
++        CUDA_CHECK(cudaMemcpy(db.data(), dst_b, (size_t) nrows * 4, cudaMemcpyDeviceToHost));
++        auto cmp = [nrows](const std::vector<float> & r, const std::vector<float> & d) {
++            int neq = 0, nbit = 0;
++            double mx = 0.0;
++            for (int i = 0; i < nrows; ++i) {
++                if (r[i] != d[i]) neq++;
++                if (memcmp(&r[i], &d[i], sizeof(float)) != 0) nbit++;
++                mx = std::max(mx, (double) std::fabs(r[i] - d[i]));
++            }
++            return std::make_tuple(nbit, neq, mx);
++        };
++        auto ca = cmp(ra, da);
++        auto cb = cmp(rb, db);
++        fprintf(stderr, "[fuse-chk] %-26s bitdiff=%d/%d maxabs=%g\n", src0_a->name, std::get<0>(ca), nrows, std::get<2>(ca));
++        fprintf(stderr, "[fuse-chk] %-26s bitdiff=%d/%d maxabs=%g\n", src0_b->name, std::get<0>(cb), nrows, std::get<2>(cb));
++        cudaFree(ref_a);
++        cudaFree(ref_b);
++    }
++
++    if (lut_timing) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = 2.0 * (double) nrows * 176.0 * nb;
++            fprintf(stderr, "[mv-pair ] %-17s+%-10s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s  th=%d minb=%d\n",
++                    src0_a->name, src0_b->name, nrows, nb, ms, ms > 0 ? bytes / ms / 1e6 : 0.0,
++                    Q5K_LUT_PAIR_THREADS, Q5K_LUT_PAIR_MINB);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
++
++    GGML_UNUSED(ctx);
++    return true;
++}
++
+ // --------------------------------------------------------------------------
+ // Q6_K: same table machinery, 6 planes instead of 5
+ // --------------------------------------------------------------------------
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+index d942754..295db27 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cuh
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -26,3 +26,16 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+ bool ggml_cuda_q6k_lut_mul_mat_vec(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
+     float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);
++
++// Q5_K gate/up pair in one launch: src0_a and src0_b are two weight matrices of
++// identical shape that consume the same activation vector (both dst tensors are
++// written, nothing else changes). Returns false, having launched nothing, when
++// either repacked buffer is unavailable; the caller must then run both matvecs
++// through the single-matrix path.
++bool ggml_cuda_q5k_lut_pair_mul_mat_vec(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0_a, const ggml_tensor * src0_b,
++    const char * src1_q8_1, float * dst_a, float * dst_b,
++    int64_t ne00, int64_t ne01, cudaStream_t stream);
++
++// Allocation-free feasibility test for the call above.
++bool ggml_cuda_q5k_lut_pair_possible(const ggml_tensor * src0_a, const ggml_tensor * src0_b, cudaStream_t stream);

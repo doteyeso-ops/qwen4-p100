@@ -1,0 +1,449 @@
+From 959bda8e06269fcdac95c286d95ecab8c1fb3936 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 18:27:42 -0600
+Subject: [PATCH 4/9] ggml-cuda: extend the sm_60 bit-plane LUT GEMV to Q6_K
+
+token_embd is Q6_K in this checkpoint and is the second-largest single
+matvec of a decode step (128000 x 2048, 215 MB): 1.03 ms at 208 GB/s on
+the stock path. Same table machinery, six planes instead of five.
+
+  LFM3-1.7B-Q5_K_M, -p 512 -n 64 -r 6, three bracketed rounds (tok/s):
+    stock 118.82   Q5_K 134.30   Q6_K 125.38   both 142.40
+  +19.8% combined: Q6_K alone +5.5%, +6.0% on top of the Q5_K LUT.
+
+Fixes to the staged WIP, both caught by the gate:
+ - block_q6_K is 210 B, so for odd blocks the 16 scale bytes at offset 192
+   are only 2-byte aligned and the 32-bit loads faulted ("misaligned
+   address"). Read them as eight 16-bit words and reassemble.
+ - Q6_K has 16 int8 scales but lut_scale_byte() decodes only the 12 bytes
+   of the Q5_K packed array, so scale indices 12..15 aliased word 3.
+
+Gate: llama-cli --single-turn --temp 0 --top-k 1 -s 1234 -n 64 on two
+prompts; md5 of the decoded text equals stock for every arm
+(a92122b9e17aee5446127bcc62671d31) and every arm self-reproduces.
+
+ne01 >= 4096 is kept: admitting the 2048-row ffn_down tensors costs
++168 MB of repacked VRAM and measured neutral (219 vs 211 GB/s).
+---
+ ggml/src/ggml-cuda/mmvq.cu     |  16 +-
+ ggml/src/ggml-cuda/q5k-lut.cu  | 362 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/q5k-lut.cuh |   5 +
+ 3 files changed, 382 insertions(+), 1 deletion(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 38d8f81..d144bb9 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1678,7 +1678,8 @@ void ggml_cuda_mul_mat_vec_q(
+     // The LUT only pays off once the matrix is big enough to amortise the table
+     // build and the extra zero-fill launch: measured 1.17-1.20x at 6144-7680 rows,
+     // 0.88x at 2048 rows and below (see the report).
+-    if (!ids && fusion == nullptr && ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++    static const bool q5k_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q5K") != nullptr;
++    if (!q5k_lut_off && !ids && fusion == nullptr && ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+         src0->type == GGML_TYPE_Q5_K && ggml_is_contiguous(src0) && ne00 % QK_K == 0 && ne01 >= 4096 &&
+         ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL &&
+         ggml_cuda_sm60_lut_available()) {
+@@ -1717,6 +1718,19 @@ void ggml_cuda_mul_mat_vec_q(
+         }
+     }
+ 
++    // sm_60 bit-plane LUT GEMV for Q6_K: same gating as Q5_K. Six planes per group
++    // instead of five makes the table build ~20% dearer per sub-block, so the ratio
++    // only pays off on the widest matrices.
++    static const bool q6k_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q6K") != nullptr;
++    if (!q6k_lut_off && !ids && fusion == nullptr && ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        src0->type == GGML_TYPE_Q6_K && ggml_is_contiguous(src0) && ne00 % QK_K == 0 && ne01 >= 4096 &&
++        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL &&
++        ggml_cuda_sm60_lut_available()) {
++        if (ggml_cuda_q6k_lut_mul_mat_vec(ctx, src0, src1_q8_1.get(), dst_d, ne00, ne01, stream)) {
++            return;
++        }
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index c12e6e6..925bead 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -468,3 +468,365 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     GGML_UNUSED(ctx);
+     return true;
+ }
++
++// --------------------------------------------------------------------------
++// Q6_K: same table machinery, 6 planes instead of 5
++// --------------------------------------------------------------------------
++// block_q6_K = { ql[128], qh[64], scales[16] (int8), d (fp16) } = 210 B / 256 w.
++// value(k) = d * sc[k/16] * (q(k) - 32),  q = nibble | (2 qh bits << 4).
++// A group of 8 consecutive k always lies inside one 16-element scale group and
++// one 32-element q8_1 block, so one 256-entry table over its 8 activations gives
++//     sum_{k in g} q_k x_k = sum_{b=0..5} 2^b T_b[i_b]
++// and sum q_k x_k - 32 sum x_k is exact in fp32 (all terms are small integers).
++//
++// Layout (identical size to the source, 210 B per 256 weights per row):
++//   A4 [sbn*8 + s][row] uint4  word gg = planes 0..3 of group gg of sub-block s (16 B)
++//   A56[sbn*4 + t][row] uint4  planes 4,5 of sub-blocks 2t,2t+1                (8 B each)
++//   AS [sbn][row]       uint4  scales[16], verbatim                          (16 B)
++//   AD [sbn][row]       half   d                                             ( 2 B)
++static const int Q6K_LUT_BS = 210;
++
++__global__ static void q6k_lut_repack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    char * dst4  = dst;
++    char * dst56 = dst4  + (int64_t) nb * 8 * nrows * 16;
++    char * dstS  = dst56 + (int64_t) nb * 4 * nrows * 16;
++    char * dstD  = dstS  + (int64_t) nb * nrows * 16;
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        const uint8_t * b  = (const uint8_t *) src + ((size_t) row * nb + sb) * (size_t) Q6K_LUT_BS;
++        const uint8_t * ql = b;         // 128 B
++        const uint8_t * qh = b + 128;   //  64 B
++        const uint8_t * sc = b + 192;   //  16 B
++
++        uint4    a4[8];
++        uint32_t p4w[8], p5w[8];
++
++        for (int s = 0; s < 8; ++s) {
++            uint32_t w[4], pa = 0, pb = 0;
++            for (int gg = 0; gg < 4; ++gg) {
++                const int g8 = 4 * s + gg;
++                const int qd = (g8 >> 2) & 3;              // 0..3 -> q1..q4
++                const int l0 = (g8 & 3) << 3;              // 0,8,16,24
++                const uint8_t * qlh = ql + (g8 >> 4) * 64;
++                const uint8_t * qhh = qh + (g8 >> 4) * 32;
++                const int s32 = (qd == 1 || qd == 3) ? 32 : 0;
++                const int sh  = (qd >= 2) ? 4 : 0;
++
++                uint32_t lp = 0, h4 = 0, h5 = 0;
++                for (int j = 0; j < 8; ++j) {
++                    const int l  = l0 + j;
++                    const int qv = (qlh[l + s32] >> sh) & 0xF;
++                    const int hb = (qhh[l] >> (2 * qd)) & 3;
++                    const int q  = qv | (hb << 4);
++                    lp |= (uint32_t) ((q >> 0) & 1) << (0  + j);
++                    lp |= (uint32_t) ((q >> 1) & 1) << (8  + j);
++                    lp |= (uint32_t) ((q >> 2) & 1) << (16 + j);
++                    lp |= (uint32_t) ((q >> 3) & 1) << (24 + j);
++                    h4 |= (uint32_t) ((q >> 4) & 1) << j;
++                    h5 |= (uint32_t) ((q >> 5) & 1) << j;
++                }
++                w[gg]  = lp;
++                pa |= (h4 & 0xFFu) << (8 * gg);
++                pb |= (h5 & 0xFFu) << (8 * gg);
++            }
++            a4[s] = make_uint4(w[0], w[1], w[2], w[3]);
++            p4w[s] = pa;
++            p5w[s] = pb;
++        }
++
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            ((uint4 *) dst4)[(int64_t) (sb * 8 + s) * nrows + row] = a4[s];
++        }
++        #pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            ((uint4 *) dst56)[(int64_t) (sb * 4 + t) * nrows + row] =
++                make_uint4(p4w[2 * t], p5w[2 * t], p4w[2 * t + 1], p5w[2 * t + 1]);
++        }
++        // block_q6_K is 210 B, so for odd blocks sc = b + 192 is only 2-byte
++        // aligned: 32-bit loads there fault with "misaligned address". Read the
++        // 16 scale bytes as eight 16-bit words and reassemble the words by hand.
++        const unsigned short * sc2 = (const unsigned short *) sc;
++        ((uint4 *) dstS)[(int64_t) sb * nrows + row] = make_uint4(
++            (uint32_t) sc2[0] | ((uint32_t) sc2[1] << 16),
++            (uint32_t) sc2[2] | ((uint32_t) sc2[3] << 16),
++            (uint32_t) sc2[4] | ((uint32_t) sc2[5] << 16),
++            (uint32_t) sc2[6] | ((uint32_t) sc2[7] << 16));
++        ((unsigned short *) dstD)[(int64_t) sb * nrows + row] = *(const unsigned short *) (b + 208);
++    }
++}
++
++// --------------------------------------------------------------------------
++// Q6_K matvec: identical table build, 6 plane lookups per group of 8
++// --------------------------------------------------------------------------
++__global__ void __launch_bounds__(Q5K_LUT_THREADS, Q5K_LUT_MINB)
++q6k_lut_mv_kernel(
++        const char * __restrict__ lut,
++        const block_q8_1 * __restrict__ y,
++        float * __restrict__ dst,
++        float * __restrict__ part,
++        int * __restrict__ cnt,
++        const int nrows, const int nb) {
++
++    __shared__ float tbl[Q5K_LUT_BATCH][Q5K_LUT_COPIES][4][Q5K_LUT_TBLP];
++    __shared__ float ab [Q5K_LUT_BATCH][4][2][16];
++
++    const int tid  = threadIdx.x;
++    const int tb   = tid & (Q5K_LUT_TBLT - 1);
++    const int sb   = blockIdx.y;
++    const int row0 = blockIdx.x * Q5K_LUT_ROWS + tid;
++
++    const uint4    * A4  = (const uint4 *) lut;
++    const uint4    * A56 = (const uint4 *) (lut + (int64_t) nb * 8 * nrows * 16);
++    const uint4    * AS  = (const uint4 *) (lut + (int64_t) nb * 8 * nrows * 16 + (int64_t) nb * 4 * nrows * 16);
++    const unsigned short * AD =
++        (const unsigned short *) (lut + (int64_t) nb * 8 * nrows * 16 + (int64_t) nb * 4 * nrows * 16 +
++                                        (int64_t) nb * nrows * 16);
++
++    const bool act = row0 < nrows;
++
++    uint4    w4[8];
++    uint4    w56[4];
++    uint4    scr;
++    unsigned short dh;
++
++    if (act) {
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            w4[s] = A4[(int64_t) (sb * 8 + s) * nrows + row0];
++        }
++        #pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            w56[t] = A56[(int64_t) (sb * 4 + t) * nrows + row0];
++        }
++        scr = AS[(int64_t) sb * nrows + row0];
++        dh  = AD[(int64_t) sb * nrows + row0];
++    } else {
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            w4[s] = make_uint4(0, 0, 0, 0);
++        }
++        #pragma unroll
++        for (int t = 0; t < 4; ++t) {
++            w56[t] = make_uint4(0, 0, 0, 0);
++        }
++        scr = make_uint4(0, 0, 0, 0);
++        dh  = 0;
++    }
++
++    const float d = __half2float(__ushort_as_half(dh));
++
++    const uint32_t scy[4] = {scr.x, scr.y, scr.z, scr.w};
++
++    const int qg_base = sb * 8;
++
++    const int bb  = tb >> 7;
++    const int t2  = tb & 127;
++    const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
++    const int jlo = tb & 15, jhi = tb >> 4;
++    const int cp  = tid & (Q5K_LUT_COPIES - 1);
++
++    float acc = 0.0f;
++
++    #pragma unroll
++    for (int s0 = 0; s0 < 8; s0 += Q5K_LUT_BATCH) {
++        #pragma unroll
++        for (int k = bb; k < Q5K_LUT_BATCH; k += 2) {
++            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + k].qs + 8 * ag + 4 * ah);
++            const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
++            const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
++            const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
++            const float x3 = (float) (int) (int8_t) ( xw >> 24);
++            ab[k][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int j = 0; j < Q5K_LUT_BATCH; ++j) {
++            const float v0 = ab[j][0][0][jlo] + ab[j][0][1][jhi];
++            const float v1 = ab[j][1][0][jlo] + ab[j][1][1][jhi];
++            const float v2 = ab[j][2][0][jlo] + ab[j][2][1][jhi];
++            const float v3 = ab[j][3][0][jlo] + ab[j][3][1][jhi];
++            #pragma unroll
++            for (int c = 0; c < Q5K_LUT_COPIES; ++c) {
++                tbl[j][c][0][tb] = v0;
++                tbl[j][c][1][tb] = v1;
++                tbl[j][c][2][tb] = v2;
++                tbl[j][c][3][tb] = v3;
++            }
++        }
++        __syncthreads();
++
++        #pragma unroll
++        for (int j = 0; j < Q5K_LUT_BATCH; ++j) {
++            const int s  = s0 + j;
++            const int qg = qg_base + s;
++            const float d8 = __low2float(y[qg].ds);
++            if (act) {
++                const uint4    w   = w4[s];
++                const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++                const uint32_t p4 = (s & 1) ? w56[s >> 1].z : w56[s >> 1].x;
++                const uint32_t p5 = (s & 1) ? w56[s >> 1].w : w56[s >> 1].y;
++
++                #pragma unroll
++                for (int gg = 0; gg < 4; ++gg) {
++                    const uint32_t v = wg[gg];
++                    const float dot =
++                        fmaf(32.0f, tbl[j][cp][gg][(p5 >> (8 * gg)) & 0xFF],
++                        fmaf(16.0f, tbl[j][cp][gg][(p4 >> (8 * gg)) & 0xFF],
++                        fmaf( 8.0f, tbl[j][cp][gg][ v >> 24],
++                        fmaf( 4.0f, tbl[j][cp][gg][(v >> 16) & 0xFF],
++                        fmaf( 2.0f, tbl[j][cp][gg][(v >>  8) & 0xFF],
++                                     tbl[j][cp][gg][ v        & 0xFF])))));
++                    const float sx = tbl[j][cp][gg][255];
++                    // 16-element scale group: weights [16*si, 16*si+16), si = 2*s + gg/2
++                    const int si = 2 * s + (gg >> 1);
++                    // scy[] holds all four scale words; lut_scale_byte() stops at 12 B
++                    // (Q5_K's packed array), so index the words directly for Q6_K.
++                    const int scv = (int) (int8_t) ((scy[si >> 2] >> (8 * (si & 3))) & 0xFFu);
++                    const float K = d * d8 * (float) scv;
++                    acc = fmaf(K, dot - 32.0f * sx, acc);
++                }
++            }
++        }
++    }
++
++    if (act) {
++        part[(int64_t) sb * nrows + row0] = acc;
++    }
++
++    if (nb > 1) {
++        __shared__ int s_last;
++        __threadfence();
++        if (tid == 0) {
++            const int prev = atomicAdd(&cnt[blockIdx.x], 1);
++            s_last = (prev == nb - 1) ? 1 : 0;
++            if (s_last) {
++                cnt[blockIdx.x] = 0;
++            }
++        }
++        __syncthreads();
++        if (s_last) {
++            float * out = dst + (int64_t) blockIdx.x * Q5K_LUT_ROWS;
++            const int n = min(Q5K_LUT_ROWS, nrows - blockIdx.x * Q5K_LUT_ROWS);
++            for (int i = tid; i < n; i += Q5K_LUT_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q5K_LUT_ROWS + i;
++                float v = part[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += part[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
++    }
++}
++
++// --------------------------------------------------------------------------
++// Q6_K host side
++// --------------------------------------------------------------------------
++static const void * q6k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it != g_lut_cache.end()) {
++        return it->second;
++    }
++
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    if (cap != cudaStreamCaptureStatusNone) {
++        return nullptr;
++    }
++
++    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
++    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
++                               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int);
++    void * buf = nullptr;
++    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++        return nullptr;
++    }
++    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
++               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int));
++
++    const int64_t total = (int64_t) nrows * nb;
++    const int nthreads  = 256;
++    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    q6k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
++    if (cudaGetLastError() != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] Q6_K repack kernel failed for %s, falling back\n", src0->name);
++        cudaFree(buf);
++        return nullptr;
++    }
++    if (sm60_lut_verbose()) {
++        fprintf(stderr, "[sm60-lut] repacked Q6_K %s [%d x %d] -> %zu MB\n",
++                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
++    }
++
++    g_lut_cache[key] = buf;
++    return buf;
++}
++
++bool ggml_cuda_q6k_lut_mul_mat_vec(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++        float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream) {
++
++    const int nrows = (int) ne01;
++    const int nb    = (int) (ne00 / QK_K);
++
++    const char * lut = (const char *) q6k_lut_get(src0, nrows, nb, stream);
++    if (lut == nullptr) {
++        return false;
++    }
++
++    static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (lut_timing) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
++    int   * cnt  = (int *) (part + (size_t) nb * nrows);
++
++    const dim3 grid((unsigned) q5k_lut_nblocks(nrows), (unsigned) nb, 1);
++    q6k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
++        lut, (const block_q8_1 *) src1_q8_1, dst, part, cnt, nrows, nb);
++    CUDA_CHECK(cudaGetLastError());
++    if (nb == 1) {
++        CUDA_CHECK(cudaMemcpyAsync(dst, part, (size_t) nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++    }
++
++    if (lut_timing) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = (double) nrows * Q6K_LUT_BS * nb;
++            fprintf(stderr, "[mv-time ] %-28s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s q6k\n",
++                    src0->name, nrows, nb, ms, ms > 0 ? bytes / ms / 1e6 : 0.0);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
++
++    GGML_UNUSED(ctx);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+index 3657494..d942754 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cuh
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -21,3 +21,8 @@ bool ggml_cuda_sm60_lut_available();
+ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
+     float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);
++
++// Same contract as the Q5_K entry point; false means the caller must fall back.
++bool ggml_cuda_q6k_lut_mul_mat_vec(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++    float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);

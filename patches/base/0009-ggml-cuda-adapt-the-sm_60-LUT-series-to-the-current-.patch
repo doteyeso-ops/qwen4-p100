@@ -1,0 +1,25 @@
+From 9b96257ad8ecc5fac4962bc4b9792d8890b6c927 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 21:36:08 -0600
+Subject: [PATCH 9/9] ggml-cuda: adapt the sm_60 LUT series to the current
+ quantize_row_q8_1_cuda signature
+
+---
+ ggml/src/ggml-cuda/mmvq.cu | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 3c51542..8d4fd50 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1851,8 +1851,8 @@ bool ggml_cuda_mul_mat_vec_q_pair(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int64_t s13 = src1->nb[3] / ts_src1;
+ 
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne10_padded * sizeof(block_q8_1) / QK8_1);
+-    quantize_row_q8_1_cuda((const float *) src1->data, nullptr, src1_q8_1.get(), src0_a->type,
+-                           ne10, s11, s12, s13, ne10_padded, 1, 1, 1, stream);
++    quantize_row_q8_1_cuda((const float *) src1->data, src1_q8_1.get(), ne10, s11, s12, s13,
++                           ne10_padded, 1, 1, 1, stream);
+ 
+     if (ggml_cuda_q5k_lut_pair_mul_mat_vec(ctx, src0_a, src0_b, src1_q8_1.get(),
+                                           (float *) a->data, (float *) b->data, ne00, ne01, stream)) {

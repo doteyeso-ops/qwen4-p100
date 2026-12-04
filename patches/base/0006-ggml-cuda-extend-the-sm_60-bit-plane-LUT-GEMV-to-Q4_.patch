@@ -1,0 +1,481 @@
+From 6bec1720395dde2fd5e8d48c363d667b285ba57b Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 19:12:00 -0600
+Subject: [PATCH 6/9] ggml-cuda: extend the sm_60 bit-plane LUT GEMV to Q4_K
+
+block_q4_K is block_q5_K minus the 32-byte qh plane and keeps the same nibble
+addressing (sub-block s of 32 weights at qs + 32*(s >> 1), low nibble for even
+s), so the Q5_K repack and table build carry over with the fifth plane dropped:
+per group of 8 the dot becomes sum_{b=0..3} 2^b T[i_b], and the min/offset term
+(-dmin*mm*sum(x)) is unchanged.
+
+Repacked layout is the same size as the source (144 B per 256 weights):
+  D4[qg][row] uint4  planes 0..3 of group-of-8 qg      (16 B / 32 w)
+  DR[sb][row] uint4  (fp16 d, fp16 dmin) + 12 B scales (16 B / 256 w)
+
+Gated to cc == 600, GGML_TYPE_Q4_K, ncols_dst == 1, no ids, no fusion,
+ne01 >= 4096, behind GGML_CUDA_NO_SM60_LUT_Q4K (empty value still disables, as
+with the Q5_K/Q6_K switches).
+
+Measured on Qwen3-VL-8B-Instruct-UD-Q4_K_XL (Q4_K = 54.6% of weights):
+llama-bench -p 512 -n 64 -r 3 -ngl 99, tg64 40.20 -> 47.94 tok/s for the Q4_K
+LUT alone (+19.3%) and 53.67 tok/s with the Q5_K/Q6_K LUTs as well (+33.5%);
+Q4_K switched off with the other two on gives 44.13 tok/s, so the switch works
+and the two contributions are additive to within 2%. Per matvec, Q4_K 12288 rows
+0.144 -> 0.086 ms (1.68x), 4096 rows 0.066 -> 0.049 ms (1.35x); stock runs at
+182-197 GB/s, i.e. instruction-bound, not bandwidth-bound. pp512 is unchanged
+(678 vs 680 tok/s): prefill does not go through mmvq.
+
+Greedy 96-token output is byte-identical to the stock arm on Qwen3-VL-8B UD-Q4_K_XL
+(md5 99f5c6fb63c0389f68caca4e606ee4db) and on RVN-Qwen3.8-27B-Heretic-Q3_K_M
+(md5 6da5651e72cf6cb1cfcbd86e5f8935e8, Q4_K = 35.3%). Per-tensor check against
+the stock vec_dot over 504 dispatches of that model: max abs err 9.5e-7 (fp32).
+
+A repacked copy doubles the VRAM of the tensors it covers, so a model can run out
+of room for it: on the 27B (12.38 GiB of weights in 16 GB) 63 of 138 Q4_K tensors
+do not fit and fall back, which is why that model gains only +8.7%. A failed
+cudaMalloc is cached as a nullptr entry so it is attempted once per tensor instead
+of once per token (12159 -> 63 retries on that model).
+---
+ ggml/src/ggml-cuda/mmvq.cu     |  47 +++++
+ ggml/src/ggml-cuda/q5k-lut.cu  | 358 +++++++++++++++++++++++++++++++++
+ ggml/src/ggml-cuda/q5k-lut.cuh |   5 +
+ 3 files changed, 410 insertions(+)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 63ffd2b..58e7491 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1674,6 +1674,53 @@ void ggml_cuda_mul_mat_vec_q(
+         cudaEventRecord(ev0, stream);
+     }
+ 
++    // sm_60 bit-plane LUT GEMV for Q4_K: same gating as Q5_K, but the tensor is
++    // 144 B per 256 weights instead of 176 B (no high bit-plane), so the same number
++    // of table builds and lookups is paid for 18% fewer bytes read. Measured per
++    // matvec on Qwen3-VL-8B Q4_K_XL (P100, 12 threads): 12288 rows 0.144 -> 0.086 ms
++    // (197 -> 331 GB/s, 1.68x); 4096 rows 0.066 -> 0.049 ms (182 -> 244 GB/s, 1.35x).
++    // Unlike Q5_K, the 4096-row case also wins, which is why the gate is unchanged
++    // at ne01 >= 4096 - there is no Q4_K shape here small enough to test the knee.
++    static const bool q4k_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q4K") != nullptr;
++    if (!q4k_lut_off && !ids && fusion == nullptr && ncols_dst == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        src0->type == GGML_TYPE_Q4_K && ggml_is_contiguous(src0) && ne00 % QK_K == 0 && ne01 >= 4096 &&
++        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL &&
++        ggml_cuda_sm60_lut_available()) {
++        static const bool lut_check = getenv("GGML_CUDA_SM60_LUT_CHECK") != nullptr;
++        if (lut_check) {
++            float * ref = nullptr;
++            cudaMalloc(&ref, (size_t) ne01 * sizeof(float));
++            mul_mat_vec_q_switch_type(
++                src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
++                ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
++                ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
++                ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
++            ggml_cuda_q4k_lut_mul_mat_vec(ctx, src0, src1_q8_1.get(), dst_d, ne00, ne01, stream);
++            cudaStreamSynchronize(stream);
++            std::vector<float> h_ref(ne01), h_lut(ne01);
++            cudaMemcpy(h_ref.data(), ref,   (size_t) ne01 * 4, cudaMemcpyDeviceToHost);
++            cudaMemcpy(h_lut.data(), dst_d, (size_t) ne01 * 4, cudaMemcpyDeviceToHost);
++            double maxabs = 0.0, maxrel = 0.0, sum2 = 0.0;
++            int nbad = 0;
++            for (int64_t i = 0; i < ne01; ++i) {
++                const double a = h_ref[i], b = h_lut[i];
++                const double da = std::fabs(a - b);
++                maxabs = std::max(maxabs, da);
++                maxrel = std::max(maxrel, std::fabs(a) > 0 ? da / std::fabs(a) : da);
++                sum2 += da * da;
++                if (da > 1e-3 * (1.0 + std::fabs(a))) nbad++;
++            }
++            fprintf(stderr, "[lut-check q4k] %-24s n=%lld maxabs=%.6g maxrel=%.3g rms=%.6g nbad=%d  ref[0]=%g lut[0]=%g\n",
++                    src0->name, (long long) ne01, maxabs, maxrel, std::sqrt(sum2 / ne01), nbad,
++                    h_ref[0], h_lut[0]);
++            cudaFree(ref);
++            return;
++        }
++        if (ggml_cuda_q4k_lut_mul_mat_vec(ctx, src0, src1_q8_1.get(), dst_d, ne00, ne01, stream)) {
++            return;
++        }
++    }
++
+     // sm_60 bit-plane LUT GEMV for Q5_K: token generation only, single channel, no fusion.
+     // The LUT only pays off once the matrix is big enough to amortise the table
+     // build and the extra zero-fill launch: measured 1.17-1.20x at 6144-7680 rows,
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index 9456001..bb7c390 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -1216,3 +1216,361 @@ bool ggml_cuda_q6k_lut_mul_mat_vec(
+     GGML_UNUSED(ctx);
+     return true;
+ }
++
++// --------------------------------------------------------------------------
++// Q4_K: identical table machinery, 4 planes instead of 5
++// --------------------------------------------------------------------------
++// block_q4_K = { d (fp16), dmin (fp16), scales[12] (packed 6-bit), qs[128] } = 144 B / 256 w.
++// It is block_q5_K minus the 32-byte qh high bit-plane, and the nibble layout is
++// identical: sub-block s of 32 weights reads qs + 32*(s >> 1), low nibble for even
++// s, high nibble for odd s. So the repack is the Q5_K repack with the high bit
++// dropped and the matvec is the Q5_K matvec without the 16x plane term:
++//     dot(group) = sum_{b=0..3} 2^b T_b[i_b]
++//     256 weights, 144 B, per row: 8 x uint4 (4 planes x 4 groups of 8) + 1 x uint4
++//     (dm + packed scales verbatim) = 144 B.
++//
++// Layout (identical size to the source):
++//   D4[qg][row] uint4  words = planes 0..3 of group-of-8 qg   (16 B / 32 w)
++//   DR[sb][row] uint4  (fp16 d, fp16 dmin) + 12 B scales      (16 B / 256 w)
++
++#ifndef Q4K_LUT_RPL
++#define Q4K_LUT_RPL 1
++#endif
++#ifndef Q4K_LUT_COPIES
++#define Q4K_LUT_COPIES 1
++#endif
++#ifndef Q4K_LUT_BATCH
++#define Q4K_LUT_BATCH 4
++#endif
++#ifndef Q4K_LUT_THREADS
++#define Q4K_LUT_THREADS 256
++#endif
++
++#define Q4K_LUT_TBLP     (Q4K_LUT_COPIES > 1 ? 257 : 256)
++#define Q4K_LUT_ROWS     (Q4K_LUT_THREADS * Q4K_LUT_RPL)
++#define Q4K_LUT_MINB     (Q4K_LUT_THREADS * Q4K_LUT_RPL <= 256 ? 4 : (Q4K_LUT_THREADS * Q4K_LUT_RPL <= 512 ? 2 : 1))
++
++static int q4k_lut_nblocks(int nrows) {
++    return (nrows + Q4K_LUT_ROWS - 1) / Q4K_LUT_ROWS;
++}
++
++__global__ static void q4k_lut_repack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    const int64_t nqg = (int64_t) 8 * nb;
++    char * dst4 = dst;
++    char * dstR = dst + nqg * nrows * 16;
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        const uint8_t * b  = (const uint8_t *) src + ((size_t) row * nb + sb) * sizeof(block_q4_K);
++        const uint8_t * qs = b + 16;           // low nibbles, 128 B
++
++        uint4 a4[8];
++
++        for (int s = 0; s < 8; ++s) {          // s = sub-block of 32 = one LUT group-of-32
++            const uint8_t * ql = qs + 32 * (s >> 1);
++            const int half = s & 1;
++
++            uint32_t w[4] = {0, 0, 0, 0};
++            for (int g = 0; g < 4; ++g) {
++                for (int p = 0; p < 8; ++p) {
++                    const int k = 8 * g + p;
++                    const uint8_t q = ql[k];
++                    const int v  = half ? (q >> 4) : (q & 0xF);
++                    w[g] |= (uint32_t) ((v >> 0) & 1) << (0 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 1) & 1) << (1 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 2) & 1) << (2 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 3) & 1) << (3 * 8 + p);
++                }
++            }
++            a4[s] = make_uint4(w[0], w[1], w[2], w[3]);
++        }
++
++        const int64_t qg0 = (int64_t) sb * 8;
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            ((uint4 *) dst4)[(qg0 + s) * nrows + row] = a4[s];
++        }
++        ((uint4 *) dstR)[(int64_t) sb * nrows + row] = *((const uint4 *) b);
++    }
++}
++
++__global__ void __launch_bounds__(Q4K_LUT_THREADS, Q4K_LUT_MINB)
++q4k_lut_mv_kernel(
++        const char * __restrict__ lut,
++        const block_q8_1 * __restrict__ y,
++        float * __restrict__ dst,
++        float * __restrict__ part,
++        int * __restrict__ cnt,
++        const int nrows, const int nb) {
++
++    __shared__ float tbl[Q4K_LUT_BATCH][Q4K_LUT_COPIES][4][Q4K_LUT_TBLP];
++    __shared__ float ab [Q4K_LUT_BATCH][4][2][16];
++
++    const int tid  = threadIdx.x;
++    const int tb   = tid & (Q5K_LUT_TBLT - 1);
++    const int sb   = blockIdx.y;
++    const int row0 = blockIdx.x * Q4K_LUT_ROWS + tid;
++
++    const uint4 * W4 = (const uint4 *) lut;
++    const uint4 * RS = (const uint4 *) (lut + (int64_t) 8 * nb * nrows * 16);
++
++    uint4    w4[Q4K_LUT_RPL][8];
++    uint4    res[Q4K_LUT_RPL];
++    bool     act[Q4K_LUT_RPL];
++
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q4K_LUT_THREADS;
++        act[r] = row < nrows;
++        if (act[r]) {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
++            }
++            res[r] = RS[(int64_t) sb * nrows + row];
++        } else {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = make_uint4(0, 0, 0, 0);
++            }
++            res[r] = make_uint4(0, 0, 0, 0);
++        }
++    }
++
++    float d   [Q4K_LUT_RPL];
++    float dmin[Q4K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        d[r]    = __half2float(__ushort_as_half((unsigned short) (res[r].x & 0xFFFFu)));
++        dmin[r] = __half2float(__ushort_as_half((unsigned short) (res[r].x >> 16)));
++    }
++
++    const int qg_base = sb * 8;
++
++    const int bb  = tb >> 7;
++    const int t2  = tb & 127;
++    const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
++    const int jlo = tb & 15, jhi = tb >> 4;
++    const int cp  = tid & (Q4K_LUT_COPIES - 1);
++
++    float acc[Q4K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        acc[r] = 0.0f;
++    }
++
++    #pragma unroll
++    for (int s0 = 0; s0 < 8; s0 += Q4K_LUT_BATCH) {
++        // ---- phase A: 128 lanes per sub-block x 16 subset sums
++        #pragma unroll
++        for (int k = bb; k < Q4K_LUT_BATCH; k += 2) {
++            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + k].qs + 8 * ag + 4 * ah);
++            const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
++            const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
++            const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
++            const float x3 = (float) (int) (int8_t) ( xw >> 24);
++            ab[k][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++        }
++        __syncthreads();
++
++        // ---- phase B: 4 merges per sub-block
++        #pragma unroll
++        for (int j = 0; j < Q4K_LUT_BATCH; ++j) {
++            const float v0 = ab[j][0][0][jlo] + ab[j][0][1][jhi];
++            const float v1 = ab[j][1][0][jlo] + ab[j][1][1][jhi];
++            const float v2 = ab[j][2][0][jlo] + ab[j][2][1][jhi];
++            const float v3 = ab[j][3][0][jlo] + ab[j][3][1][jhi];
++            #pragma unroll
++            for (int c = 0; c < Q4K_LUT_COPIES; ++c) {
++                tbl[j][c][0][tb] = v0;
++                tbl[j][c][1][tb] = v1;
++                tbl[j][c][2][tb] = v2;
++                tbl[j][c][3][tb] = v3;
++            }
++        }
++        __syncthreads();
++
++        // ---- dot products for the batch
++        #pragma unroll
++        for (int j = 0; j < Q4K_LUT_BATCH; ++j) {
++            const int s  = s0 + j;
++            const int qg = qg_base + s;
++            const float d8 = __low2float(y[qg].ds);
++            #pragma unroll
++            for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++                if (act[r]) {
++                    unsigned sc, mm;
++                    lut_scale_min(s, res[r].y, res[r].z, res[r].w, sc, mm);
++                    const float c1 = d[r]    * (float) sc;
++                    const float c2 = dmin[r] * (float) mm;
++
++                    const uint4    w = w4[r][s];
++                    const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++                    float dot = 0.0f;
++                    #pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        const uint32_t v = wg[g];
++                        dot = fmaf(8.0f, tbl[j][cp][g][ v >> 24],
++                              fmaf(4.0f, tbl[j][cp][g][(v >> 16) & 0xFF],
++                              fmaf(2.0f, tbl[j][cp][g][(v >>  8) & 0xFF],
++                                         tbl[j][cp][g][ v        & 0xFF] + dot)));
++                    }
++                    // T[255] is the sum of the 8 activations, so this is the group's sum of x
++                    const float sx = (tbl[j][cp][0][255] + tbl[j][cp][1][255]) +
++                                     (tbl[j][cp][2][255] + tbl[j][cp][3][255]);
++
++                    acc[r] = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc[r]);
++                }
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q4K_LUT_THREADS;
++        if (act[r]) {
++            part[(int64_t) sb * nrows + row] = acc[r];
++        }
++    }
++
++    if (nb > 1) {
++        __shared__ int s_last;
++        __threadfence();
++        if (tid == 0) {
++            const int prev = atomicAdd(&cnt[blockIdx.x], 1);
++            s_last = (prev == nb - 1) ? 1 : 0;
++            if (s_last) {
++                cnt[blockIdx.x] = 0;   // reset for the next launch
++            }
++        }
++        __syncthreads();
++        if (s_last) {
++            float * out = dst + (int64_t) blockIdx.x * Q4K_LUT_ROWS;
++            const int n = min(Q4K_LUT_ROWS, nrows - blockIdx.x * Q4K_LUT_ROWS);
++            for (int i = tid; i < n; i += Q4K_LUT_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q4K_LUT_ROWS + i;
++                float v = part[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += part[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
++    }
++}
++
++// --------------------------------------------------------------------------
++// Q4_K host side
++// --------------------------------------------------------------------------
++static const void * q4k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it != g_lut_cache.end()) {
++        return it->second;
++    }
++
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    if (cap != cudaStreamCaptureStatusNone) {
++        return nullptr;
++    }
++
++    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
++    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
++                               ((size_t) q4k_lut_nblocks(nrows) + 1) * sizeof(int);
++    void * buf = nullptr;
++    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
++        cudaGetLastError();
++        // Cache the negative result: without this, a model whose repacked copy does
++        // not fit next to the weights (a 27B Q4_K on a 16 GB card, say) retries the
++        // allocation for every tensor on every token - thousands of failed
++        // cudaMalloc calls plus stderr writes per token. A nullptr entry makes the
++        // lookup above return nullptr, i.e. fall back silently from then on.
++        fprintf(stderr, "[sm60-lut] Q4_K cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++        g_lut_cache[key] = nullptr;
++        return nullptr;
++    }
++    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
++               ((size_t) q4k_lut_nblocks(nrows) + 1) * sizeof(int));
++
++    const int64_t total = (int64_t) nrows * nb;
++    const int nthreads  = 256;
++    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    q4k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
++    if (cudaGetLastError() != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] Q4_K repack kernel failed for %s, falling back\n", src0->name);
++        cudaFree(buf);
++        return nullptr;
++    }
++    if (sm60_lut_verbose()) {
++        fprintf(stderr, "[sm60-lut] repacked Q4_K %s [%d x %d] -> %zu MB\n",
++                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
++    }
++
++    g_lut_cache[key] = buf;
++    return buf;
++}
++
++bool ggml_cuda_q4k_lut_mul_mat_vec(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++        float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream) {
++
++    const int nrows = (int) ne01;
++    const int nb    = (int) (ne00 / QK_K);
++
++    const char * lut = (const char *) q4k_lut_get(src0, nrows, nb, stream);
++    if (lut == nullptr) {
++        return false;
++    }
++
++    static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (lut_timing) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
++    int   * cnt  = (int *) (part + (size_t) nb * nrows);
++
++    const dim3 grid((unsigned) q4k_lut_nblocks(nrows), (unsigned) nb, 1);
++    q4k_lut_mv_kernel<<<grid, Q4K_LUT_THREADS, 0, stream>>>(
++        lut, (const block_q8_1 *) src1_q8_1, dst, part, cnt, nrows, nb);
++    CUDA_CHECK(cudaGetLastError());
++    if (nb == 1) {
++        CUDA_CHECK(cudaMemcpyAsync(dst, part, (size_t) nrows * sizeof(float), cudaMemcpyDeviceToDevice, stream));
++    }
++
++    if (lut_timing) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = (double) nrows * 144.0 * nb;
++            fprintf(stderr, "[mv-time ] %-28s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s q4k rpl=%d cp=%d b=%d th=%d\n",
++                    src0->name, nrows, nb, ms, ms > 0 ? bytes / ms / 1e6 : 0.0,
++                    Q4K_LUT_RPL, Q4K_LUT_COPIES, Q4K_LUT_BATCH, Q4K_LUT_THREADS);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
++
++    GGML_UNUSED(ctx);
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+index 295db27..ca42f7d 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cuh
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -39,3 +39,8 @@ bool ggml_cuda_q5k_lut_pair_mul_mat_vec(
+ 
+ // Allocation-free feasibility test for the call above.
+ bool ggml_cuda_q5k_lut_pair_possible(const ggml_tensor * src0_a, const ggml_tensor * src0_b, cudaStream_t stream);
++
++// Q4_K: the same scheme with 4 planes (no high bit-plane). 144 B / 256 weights.
++bool ggml_cuda_q4k_lut_mul_mat_vec(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++    float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);

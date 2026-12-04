@@ -1,0 +1,432 @@
+From 3da3ec56c9182e4bea0500df4d009b3d00c5bf03 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 16:19:33 -0600
+Subject: [PATCH 2/9] ggml-cuda: batch the sm_60 LUT table build to cut block
+ barriers 4x
+
+---
+ ggml/src/ggml-cuda/q5k-lut.cu | 292 ++++++++++++++++++++--------------
+ 1 file changed, 173 insertions(+), 119 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index f7c6da3..88d165e 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -1,31 +1,25 @@
+-// Bit-plane LUT GEMV for Q5_K on sm_60 (Tesla P100).
++// Bit-plane LUT GEMV for Q5_K / Q6_K on sm_60 (Tesla P100).
+ //
+ // Why: on cc 6.0 there is no IDP.4A, so ggml_cuda_dp4a expands to 4 BFE + 4 XMAD
+ // + IADD and the Q5_K mmvq vec_dot additionally spends ~12 integer ops per 8
+-// weights on nibble/high-bit extraction. Measured instruction roofline for the
+-// stock kernel is ~277 GB/s of weights and it realises ~51% of it.
++// weights on nibble/high-bit extraction.
+ //
+-// Scheme (same idea as the standalone proof of concept in ~/p100-lut/gemv):
+-// a weight group of 8 columns is bit-transposed into 5 plane bytes (one per bit
+-// of the 5-bit q5_K code, MSB last). For plane b, byte bit p == bit b of weight p.
+-// With a table over the 8 activations of the group,
++// Scheme: a weight group of 8 columns is bit-transposed into one plane byte per
++// bit of the quant code. For plane b, byte bit p == bit b of weight p. With a
++// table over the 8 activations of the group,
+ //     T[idx] = sum_{p in idx} x_p,
+ // one lookup gives the sum of the selected activations, hence
+-//     dot(group) = T[i0] + 2*T[i1] + 4*T[i2] + 8*T[i3] + 16*T[i4]
+-// where i_b is plane b's byte. No int-to-float convert and no per-weight extract.
+-// 256-entry tables (one per group of 8) are used because a 4-bit index table
+-// needs twice as many shared-memory lookups per byte of weights.
++//     dot(group) = sum_b 2^b * T[i_b]
++// No int-to-float convert and no per-weight extract. 256-entry tables (one per
++// group of 8) are used because a 4-bit index table needs twice as many
++// shared-memory lookups per byte of weights.
+ //
+-// Layout of the repacked tensor (identical size to the source, 176 B per 256
+-// weights per row) - transposed so that consecutive *rows* are contiguous, which
+-// is what makes the 16 B-per-lane weight loads coalesce:
+-//   W4[qg][row]  uint4   4 words, word g = planes 0..3 of group g  (16 B / 32 weights)
+-//   W5[qg/4][row] uint4  4 words, word (qg%4) = plane 4 bytes of groups 0..3
+-//   RS[sb][row]  uint4   dm (fp16 d, fp16 dmin) + the original 12 B scales
+-//   nqg = ncols/32, nb = ncols/256.
++// Layout of the repacked tensor (identical size to the source) - transposed so
++// that consecutive *rows* are contiguous, which is what makes the 16 B-per-lane
++// weight loads coalesce.
+ //
+-// Only reached when: cc == 600, type == Q5_K, ncols_dst == 1, single channel, no
+-// ids, and GGML_CUDA_NO_SM60_LUT is unset.
++// Only reached when: cc == 600, type == Q5_K/Q6_K, ncols_dst == 1, single
++// channel, no ids, and GGML_CUDA_NO_SM60_LUT is unset.
+ 
+ #include "q5k-lut.cuh"
+ #include "dequantize.cuh"
+@@ -38,12 +32,32 @@
+ #include <mutex>
+ #include <utility>
+ 
+-#ifndef Q5K_LUT_LOADONLY
+-#define Q5K_LUT_LOADONLY 0
++// Rows handled per lane: the shared 256-entry tables are built once per block and
++// amortised over THREADS * RPL rows, so this divides the per-output build cost.
++#ifndef Q5K_LUT_RPL
++#define Q5K_LUT_RPL 1
++#endif
++// Number of bank-rotated copies of each 256-entry table.
++#ifndef Q5K_LUT_COPIES
++#define Q5K_LUT_COPIES 1
++#endif
++// Sub-blocks of 32 weights whose tables are built per barrier pair. The build is
++// two-phase (subset sums -> 256-entry merge) and each phase boundary is a block
++// barrier; batching amortises the barrier over several sub-blocks.
++#ifndef Q5K_LUT_BATCH
++#define Q5K_LUT_BATCH 4
++#endif
++#ifndef Q5K_LUT_THREADS
++#define Q5K_LUT_THREADS 256
+ #endif
+ 
+-#define Q5K_LUT_ROWS     256   // one row per thread
+-#define Q5K_LUT_THREADS  256
++#define Q5K_LUT_TBLT     256   // threads that participate in the shared-table build
++// Bank-rotation stride: with replicated copies, padding each 256-entry table to
++// 257 floats makes copy c start 4 banks (4*c mod 32) after copy 0, so lanes that
++// pick different copies do not land in the same bank for the same index.
++#define Q5K_LUT_TBLP     (Q5K_LUT_COPIES > 1 ? 257 : 256)
++#define Q5K_LUT_ROWS     (Q5K_LUT_THREADS * Q5K_LUT_RPL)
++#define Q5K_LUT_MINB     (Q5K_LUT_THREADS * Q5K_LUT_RPL <= 256 ? 4 : (Q5K_LUT_THREADS * Q5K_LUT_RPL <= 512 ? 2 : 1))
+ 
+ static bool sm60_lut_verbose() {
+     static const bool v = getenv("GGML_CUDA_SM60_LUT_VERBOSE") != nullptr;
+@@ -53,6 +67,9 @@ static bool sm60_lut_verbose() {
+ // --------------------------------------------------------------------------
+ // repack: Q5_K (row-major, 176 B blocks) -> bit-plane layout above
+ // --------------------------------------------------------------------------
++// dst4[qg][row]    uint4  4 words = planes 0..3 of group-of-8 qg     (16 B / 32 w)
++// dst5[qg/4][row]  uint4  4 words = plane 4 bytes of groups 0..3
++// dstR[sb][row]    uint4  dm (fp16 d, fp16 dmin) + the original 12 B scales
+ __global__ static void q5k_lut_repack_kernel(
+         const char * __restrict__ src, char * __restrict__ dst,
+         const int nrows, const int nb) {
+@@ -72,7 +89,7 @@ __global__ static void q5k_lut_repack_kernel(
+         const uint8_t * qh = b + 16;           // high bit,    32 B
+         const uint8_t * qs = b + 16 + 32;      // low 4 bits, 128 B
+ 
+-        uint4   a4[8];
++        uint4    a4[8];
+         uint32_t p4[8];
+ 
+         for (int s = 0; s < 8; ++s) {          // s = sub-block of 32 = one LUT group-of-32
+@@ -99,15 +116,10 @@ __global__ static void q5k_lut_repack_kernel(
+         }
+ 
+         const int64_t qg0 = (int64_t) sb * 8;
+-        ((uint4 *) dst4)[(qg0 + 0) * nrows + row] = a4[0];
+-        ((uint4 *) dst4)[(qg0 + 1) * nrows + row] = a4[1];
+-        ((uint4 *) dst4)[(qg0 + 2) * nrows + row] = a4[2];
+-        ((uint4 *) dst4)[(qg0 + 3) * nrows + row] = a4[3];
+-        ((uint4 *) dst4)[(qg0 + 4) * nrows + row] = a4[4];
+-        ((uint4 *) dst4)[(qg0 + 5) * nrows + row] = a4[5];
+-        ((uint4 *) dst4)[(qg0 + 6) * nrows + row] = a4[6];
+-        ((uint4 *) dst4)[(qg0 + 7) * nrows + row] = a4[7];
+-
++        #pragma unroll
++        for (int s = 0; s < 8; ++s) {
++            ((uint4 *) dst4)[(qg0 + s) * nrows + row] = a4[s];
++        }
+         ((uint4 *) dst5)[(int64_t) (2 * sb + 0) * nrows + row] = make_uint4(p4[0], p4[1], p4[2], p4[3]);
+         ((uint4 *) dst5)[(int64_t) (2 * sb + 1) * nrows + row] = make_uint4(p4[4], p4[5], p4[6], p4[7]);
+ 
+@@ -117,7 +129,7 @@ __global__ static void q5k_lut_repack_kernel(
+ }
+ 
+ // --------------------------------------------------------------------------
+-// matvec: one block = 256 rows x one 256-weight super-block of k
++// matvec: one block = ROWS rows x one super-block of k
+ // --------------------------------------------------------------------------
+ // byte i of the 12-byte packed scales array, taken out of the three words that
+ // carry it so that no local (stack) array is needed.
+@@ -138,128 +150,162 @@ static __device__ __forceinline__ void lut_scale_min(int j, uint32_t y_, uint32_
+     }
+ }
+ 
+-__global__ void __launch_bounds__(Q5K_LUT_THREADS, 2) q5k_lut_mv_kernel(
++__global__ void __launch_bounds__(Q5K_LUT_THREADS, Q5K_LUT_MINB)
++q5k_lut_mv_kernel(
+         const char * __restrict__ lut,
+         const block_q8_1 * __restrict__ y,
+         float * __restrict__ dst,
+         const int nrows, const int nqg, const int nb) {
+ 
+-    // tbl[g][idx] = sum of the 8 activations of group g selected by idx
+-    // ab[g][h][j] = sum of the 4 activations of half-group (g,h) selected by j
+-    __shared__ float tbl[4][256];
+-    __shared__ float ab[4][2][16];
++    // tbl[b][c][g][idx] = sum of the 8 activations of group g of batched sub-block b
++    // copy c is selected per lane, so that lanes reading the same index do not all
++    // hit the same bank.
++    __shared__ float tbl[Q5K_LUT_BATCH][Q5K_LUT_COPIES][4][Q5K_LUT_TBLP];
++    __shared__ float ab [Q5K_LUT_BATCH][4][2][16];
+ 
+     const int tid  = threadIdx.x;
++    const int tb   = tid & (Q5K_LUT_TBLT - 1);
+     const int sb   = blockIdx.y;
+-    const int row  = blockIdx.x * Q5K_LUT_ROWS + tid;
+-    const bool act = row < nrows;
++    const int row0 = blockIdx.x * Q5K_LUT_ROWS + tid;
+ 
+     const uint4 * W4 = (const uint4 *) lut;
+     const uint4 * W5 = (const uint4 *) (lut + (int64_t) nqg * nrows * 16);
+     const uint4 * RS = (const uint4 *) (lut + (int64_t) nqg * nrows * 16 + (int64_t) (nqg / 4) * nrows * 16);
+ 
+-    // The whole super-block of this row lives in registers before the table loop
+-    // starts: 176 B per lane, 11 loads issued back to back. That removes every
+-    // DRAM stall from the loop body, which is what the barrier structure makes
+-    // expensive (two __syncthreads per 32 weights).
+-    uint4    w4[8];
+-    uint4    w5[2];
+-    uint4    res;
+-    if (act) {
+-        #pragma unroll
+-        for (int s = 0; s < 8; ++s) {
+-            w4[s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
+-        }
+-        w5[0] = W5[(int64_t) (2 * sb + 0) * nrows + row];
+-        w5[1] = W5[(int64_t) (2 * sb + 1) * nrows + row];
+-        res   = RS[(int64_t) sb * nrows + row];
+-    } else {
+-        #pragma unroll
+-        for (int s = 0; s < 8; ++s) {
+-            w4[s] = make_uint4(0, 0, 0, 0);
++    // The whole super-block of each row lives in registers before the table loop
++    // starts: 176 B per lane per row. That removes every DRAM stall from the loop
++    // body, which is what the barrier structure makes expensive.
++    uint4    w4[Q5K_LUT_RPL][8];
++    uint4    w5[Q5K_LUT_RPL][2];
++    uint4    res[Q5K_LUT_RPL];
++    bool     act[Q5K_LUT_RPL];
++
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q5K_LUT_THREADS;
++        act[r] = row < nrows;
++        if (act[r]) {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
++            }
++            w5[r][0] = W5[(int64_t) (2 * sb + 0) * nrows + row];
++            w5[r][1] = W5[(int64_t) (2 * sb + 1) * nrows + row];
++            res[r]   = RS[(int64_t) sb * nrows + row];
++        } else {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = make_uint4(0, 0, 0, 0);
++            }
++            w5[r][0] = make_uint4(0, 0, 0, 0);
++            w5[r][1] = make_uint4(0, 0, 0, 0);
++            res[r]   = make_uint4(0, 0, 0, 0);
+         }
+-        w5[0] = make_uint4(0, 0, 0, 0);
+-        w5[1] = make_uint4(0, 0, 0, 0);
+-        res   = make_uint4(0, 0, 0, 0);
+     }
+ 
+     // bytes 0..3 hold (fp16 d, fp16 dmin); bytes 4..15 the packed 6-bit scales/mins
+-    const float d    = __half2float(__ushort_as_half((unsigned short) (res.x & 0xFFFFu)));
+-    const float dmin = __half2float(__ushort_as_half((unsigned short) (res.x >> 16)));
++    float d   [Q5K_LUT_RPL];
++    float dmin[Q5K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        d[r]    = __half2float(__ushort_as_half((unsigned short) (res[r].x & 0xFFFFu)));
++        dmin[r] = __half2float(__ushort_as_half((unsigned short) (res[r].x >> 16)));
++    }
+ 
+     const int qg_base = sb * 8;
+ 
+-    // selector for the cheap half of the table build (threads < 128)
+-    const int ag = tid >> 5, ah = (tid >> 4) & 1, aj = tid & 15;
+-    const int jlo = tid & 15, jhi = tid >> 4;
+-
+-    float acc = 0.0f;
++    // selector for the cheap half of the table build
++    const int bb  = Q5K_LUT_BATCH == 1 ? 0 : (tb >> 7);
++    const int t2  = Q5K_LUT_BATCH == 1 ? tb : (tb & 127);
++    const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
++    const int jlo = tb & 15, jhi = tb >> 4;
++    const int cp  = tid & (Q5K_LUT_COPIES - 1);
+ 
++    float acc[Q5K_LUT_RPL];
+     #pragma unroll
+-    for (int s = 0; s < 8; ++s) {
+-        const int qg = qg_base + s;
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        acc[r] = 0.0f;
++    }
+ 
+-        // ---- build: 128 threads x 16 subset sums, then 256 threads x 4 merges
+-        if (tid < 128) {
+-            const uint32_t xw = *(const uint32_t *) (y[qg].qs + 8 * ag + 4 * ah);
++    #pragma unroll
++    for (int s0 = 0; s0 < 8; s0 += Q5K_LUT_BATCH) {
++        // ---- phase A: 128 lanes per sub-block x 16 subset sums
++        if (Q5K_LUT_BATCH > 1 || t2 < 128) {
++            const uint32_t xw = *(const uint32_t *) (y[qg_base + s0 + bb].qs + 8 * ag + 4 * ah);
+             const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
+             const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
+             const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
+             const float x3 = (float) (int) (int8_t) ( xw >> 24);
+-            ab[ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
+-                             ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++            ab[bb][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                 ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
+         }
+         __syncthreads();
+-        {
+-            tbl[0][tid] = ab[0][0][jlo] + ab[0][1][jhi];
+-            tbl[1][tid] = ab[1][0][jlo] + ab[1][1][jhi];
+-            tbl[2][tid] = ab[2][0][jlo] + ab[2][1][jhi];
+-            tbl[3][tid] = ab[3][0][jlo] + ab[3][1][jhi];
++
++        // ---- phase B: 4 merges per sub-block
++        #pragma unroll
++        for (int j = 0; j < Q5K_LUT_BATCH; ++j) {
++            const float v0 = ab[j][0][0][jlo] + ab[j][0][1][jhi];
++            const float v1 = ab[j][1][0][jlo] + ab[j][1][1][jhi];
++            const float v2 = ab[j][2][0][jlo] + ab[j][2][1][jhi];
++            const float v3 = ab[j][3][0][jlo] + ab[j][3][1][jhi];
++            #pragma unroll
++            for (int c = 0; c < Q5K_LUT_COPIES; ++c) {
++                tbl[j][c][0][tb] = v0;
++                tbl[j][c][1][tb] = v1;
++                tbl[j][c][2][tb] = v2;
++                tbl[j][c][3][tb] = v3;
++            }
+         }
+         __syncthreads();
+ 
+-        if (act) {
+-            const uint32_t hw = (s & 3) == 0 ? w5[s >> 2].x : (s & 3) == 1 ? w5[s >> 2].y
+-                              : (s & 3) == 2 ? w5[s >> 2].z : w5[s >> 2].w;
+-
+-            unsigned sc, mm;
+-            lut_scale_min(s, res.y, res.z, res.w, sc, mm);
+-            const float c1 = d    * (float) sc;
+-            const float c2 = dmin * (float) mm;
++        // ---- dot products for the batch
++        #pragma unroll
++        for (int j = 0; j < Q5K_LUT_BATCH; ++j) {
++            const int s  = s0 + j;
++            const int qg = qg_base + s;
+             const float d8 = __low2float(y[qg].ds);
+-
+-            const uint4    w = w4[s];
+-            const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
+-            float dot = 0.0f;
+-#if Q5K_LUT_LOADONLY
+-            dot = (float) (int) (wg[0] ^ wg[1] ^ wg[2] ^ wg[3] ^ hw ^ (uint32_t) tbl[0][s]);
+-            const float sx = 1.0f;
+-#else
+             #pragma unroll
+-            for (int g = 0; g < 4; ++g) {
+-                const uint32_t v = wg[g];
+-                dot = fmaf(16.0f, tbl[g][(hw >> (8 * g)) & 0xFF],
+-                      fmaf( 8.0f, tbl[g][ v >> 24],
+-                      fmaf( 4.0f, tbl[g][(v >> 16) & 0xFF],
+-                      fmaf( 2.0f, tbl[g][(v >>  8) & 0xFF],
+-                                   tbl[g][ v        & 0xFF] + dot))));
++            for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++                if (act[r]) {
++                    const uint32_t hw = (s & 3) == 0 ? w5[r][s >> 2].x : (s & 3) == 1 ? w5[r][s >> 2].y
++                                      : (s & 3) == 2 ? w5[r][s >> 2].z : w5[r][s >> 2].w;
++
++                    unsigned sc, mm;
++                    lut_scale_min(s, res[r].y, res[r].z, res[r].w, sc, mm);
++                    const float c1 = d[r]    * (float) sc;
++                    const float c2 = dmin[r] * (float) mm;
++
++                    const uint4    w = w4[r][s];
++                    const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++                    float dot = 0.0f;
++                    #pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        const uint32_t v = wg[g];
++                        dot = fmaf(16.0f, tbl[j][cp][g][(hw >> (8 * g)) & 0xFF],
++                              fmaf( 8.0f, tbl[j][cp][g][ v >> 24],
++                              fmaf( 4.0f, tbl[j][cp][g][(v >> 16) & 0xFF],
++                              fmaf( 2.0f, tbl[j][cp][g][(v >>  8) & 0xFF],
++                                           tbl[j][cp][g][ v        & 0xFF] + dot))));
++                    }
++                    // T[255] is the sum of the 8 activations, so this is the group's sum of x
++                    const float sx = (tbl[j][cp][0][255] + tbl[j][cp][1][255]) +
++                                     (tbl[j][cp][2][255] + tbl[j][cp][3][255]);
++
++                    acc[r] = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc[r]);
++                }
+             }
+-            // T[255] is the sum of the 8 activations, so this is the group's sum of x
+-            const float sx = (tbl[0][255] + tbl[1][255]) + (tbl[2][255] + tbl[3][255]);
+-#endif
+-
+-            acc = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc);
+         }
+-        // no barrier here: the next iteration's phase A only touches `ab`, and the
+-        // barrier between its phase A and phase B orders the `tbl` rewrite after
+-        // this iteration's reads.
+     }
+ 
+     // Each row is written by exactly nb blocks, so the partials go to a workspace
+     // with plain stores and a second kernel sums them in a fixed order. That keeps
+     // the whole op deterministic (atomicAdd ordering is not) at the same launch count.
+-    if (act) {
+-        dst[(int64_t) sb * nrows + row] = acc;
++    #pragma unroll
++    for (int r = 0; r < Q5K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q5K_LUT_THREADS;
++        if (act[r]) {
++            dst[(int64_t) sb * nrows + row] = acc[r];
++        }
+     }
+ }
+ 
+@@ -351,10 +397,11 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     }
+ 
+     static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+-    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr, evm = nullptr;
+     if (lut_timing) {
+         cudaEventCreate(&ev0);
+         cudaEventCreate(&ev1);
++        cudaEventCreate(&evm);
+         cudaEventRecord(ev0, stream);
+     }
+ 
+@@ -364,6 +411,9 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     q5k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
+         lut, (const block_q8_1 *) src1_q8_1, part, nrows, nqg, nb);
+     CUDA_CHECK(cudaGetLastError());
++    if (lut_timing) {
++        cudaEventRecord(evm, stream);
++    }
+ 
+     if (nb > 1) {
+         q5k_lut_reduce_kernel<<<(unsigned) ((nrows + 255) / 256), 256, 0, stream>>>(part, dst, nrows, nb);
+@@ -378,13 +428,17 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+             float ms = 0.0f;
+             cudaEventElapsedTime(&ms, ev0, ev1);
+             const double bytes = (double) nrows * 176.0 * nb;
+-            fprintf(stderr, "[lut-time] %-28s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s\n",
+-                    src0->name, nrows, nb, ms, ms > 0 ? bytes / ms / 1e6 : 0.0);
++            float msm = 0.0f;
++            cudaEventElapsedTime(&msm, ev0, evm);
++            fprintf(stderr, "[mv-time ] %-28s rows=%5d nb=%d  %7.3f ms  %6.1f GB/s (total %7.3f) rpl=%d cp=%d b=%d th=%d\n",
++                    src0->name, nrows, nb, msm, msm > 0 ? bytes / msm / 1e6 : 0.0, ms,
++                    Q5K_LUT_RPL, Q5K_LUT_COPIES, Q5K_LUT_BATCH, Q5K_LUT_THREADS);
+         } else {
+             cudaGetLastError();
+         }
+         cudaEventDestroy(ev0);
+         cudaEventDestroy(ev1);
++        cudaEventDestroy(evm);
+     }
+ 
+     GGML_UNUSED(ctx);

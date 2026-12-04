@@ -1,0 +1,57 @@
+From ed43bb5e1c659efaa461ca4b53bc87e9dc28acd1 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 20:15:29 -0600
+Subject: [PATCH 8/9] ggml-cuda: diff the sm_60 LUT against the rebuilt source,
+ not the planes
+
+GGML_CUDA_SM60_LUT_CHECK launches the stock vec_dot as a reference and diffs the
+LUT against it. With the planes repacked in place the tensor no longer holds
+block_qX_K after its first dispatch, so the reference was reading plane bytes as
+if they were blocks: maxabs and rms came out garbage and the rms even NaN, which
+looked like a LUT bug.
+
+Both check sites now ask ggml_cuda_sm60_lut_orig() for the source first, so the
+reference launch reads the original order in either mode. With in-place on:
+
+  LFM3-1.7B-Q5_K_M   Q5_K/Q6_K  117 dispatches  worst maxabs 3.58e-07  nbad 0
+  Qwen3-VL-8B Q4_K_XL  Q4_K    1134 dispatches  worst maxabs 3.05e-05  nbad 0
+  Qwen3-VL-8B Q4_K_XL  Q5_K/Q6_K 90 dispatches  worst maxabs 1.53e-05  nbad 0
+
+nbad counts elements beyond 1e-3*(1+|ref|), so nothing is off by more than the
+documented fp32 summation-order difference.
+---
+ ggml/src/ggml-cuda/mmvq.cu | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 54d98fd..3c51542 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1702,8 +1702,12 @@ void ggml_cuda_mul_mat_vec_q(
+         if (lut_check) {
+             float * ref = nullptr;
+             cudaMalloc(&ref, (size_t) ne01 * sizeof(float));
++            // The reference launch has to read block_qX_K, so rebuild the source when the
++            // tensor was repacked in place - otherwise this diffs the LUT against the
++            // plane layout being read as blocks, which is garbage after the first dispatch.
++            const void * ref_w = ggml_cuda_sm60_lut_orig(src0, stream);
+             mul_mat_vec_q_switch_type(
+-                src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
++                ref_w, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
+                 ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                 ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);
+@@ -1746,8 +1750,12 @@ void ggml_cuda_mul_mat_vec_q(
+         if (lut_check) {
+             float * ref = nullptr;
+             cudaMalloc(&ref, (size_t) ne01 * sizeof(float));
++            // The reference launch has to read block_qX_K, so rebuild the source when the
++            // tensor was repacked in place - otherwise this diffs the LUT against the
++            // plane layout being read as blocks, which is garbage after the first dispatch.
++            const void * ref_w = ggml_cuda_sm60_lut_orig(src0, stream);
+             mul_mat_vec_q_switch_type(
+-                src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
++                ref_w, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, ne00,
+                 ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
+                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
+                 ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

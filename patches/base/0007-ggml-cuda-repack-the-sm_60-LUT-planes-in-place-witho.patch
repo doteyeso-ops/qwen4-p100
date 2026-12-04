@@ -1,0 +1,837 @@
+From b87682dacf68ff9483d0c62a44ce0df382482cb7 Mon Sep 17 00:00:00 2001
+From: agent <agent@local>
+Date: Tue, 24 Nov 2026 19:54:41 -0600
+Subject: [PATCH 7/9] ggml-cuda: repack the sm_60 LUT planes in place, without
+ a second copy
+
+The plane layout is byte-for-byte the same size as block_qX_K, so keeping both
+copies doubled the weight footprint and made the LUT a partial win on any model
+that only just fits: on RVN-Qwen3.8-27B Q3_K_M (12.38 GiB in 16 GB) the repacked
+copies competed with the weights, tensors fell back to the stock kernel and the
+model gained far less than the 8B does.
+
+With GGML_CUDA_NO_SM60_LUT_INPLACE unset, sm60_lut_open() copies the source into
+one shared staging buffer and writes the planes over the tensor itself, so a
+repacked tensor costs only its reduction scratch - nb*nrows floats plus one int
+per row block, a few MB - instead of a second full copy. The staging buffer is
+sized once to the largest tensor that is repacked and is never freed.
+
+Only the LUT GEMV reads the plane layout. Prefill goes through mmq or cuBLAS and a
+batch wider than one token through the stock vec_dot, and both need the original
+block_qX_K order, so each layout gets an exact inverse kernel and
+ggml_cuda_sm60_lut_orig() rebuilds the blocks in the staging buffer on demand,
+one tensor at a time. ggml_cuda_mul_mat() substitutes it whenever ncols != 1 and
+ggml_cuda_mul_mat_vec_q() does so for a fused or MUL_MAT_ID launch, which are the
+only paths that would otherwise read the plane layout as if it were blocks.
+
+Because the staging buffer already held the source of every tensor that was
+repacked in place, the rebuild never has to allocate, so the substitution cannot
+cudaMalloc during a stream capture.
+
+The three getters now share one sm60_lut_open() that returns a slot holding the
+plane pointer plus the partial/ticket scratch, which is what makes the scratch a
+separate allocation in the in-place case.
+
+GGML_CUDA_SM60_LUT_INPLACE_CHECK=1 repacks in place and then diffs the inverse
+against the bytes it replaced: bytediff=0 over all 166 Qwen3-VL-8B tensors
+(126 Q4_K, 20 Q5_K, 20 Q6_K) and all 30 LFM3 tensors.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  15 +
+ ggml/src/ggml-cuda/mmvq.cu      |  16 +-
+ ggml/src/ggml-cuda/q5k-lut.cu   | 605 +++++++++++++++++++++++---------
+ ggml/src/ggml-cuda/q5k-lut.cuh  |  11 +
+ 4 files changed, 481 insertions(+), 166 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4c69405..2d59c99 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2622,6 +2622,21 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
+         return;
+     }
++    // sm_60 LUT tensors are repacked over their own bytes and only the LUT GEMV
++    // (ncols_dst == 1, dispatched below) knows that layout. Batched decode, mmq and
++    // cuBLAS all need the original block_qX_K order, so rebuild it in the staging
++    // buffer and read the weights from there. Everything above this point is for
++    // float src0 and cannot hold a repacked tensor.
++    ggml_tensor src0_lut_orig;
++    if (ne11 != 1 && ggml_cuda_sm60_lut_is_inplace(src0)) {
++        const void * orig = ggml_cuda_sm60_lut_orig(src0, ctx.stream());
++        if (orig == nullptr) {
++            GGML_ABORT("sm_60 LUT: could not rebuild the original weights of %s", src0->name);
++        }
++        src0_lut_orig      = *src0;
++        src0_lut_orig.data = const_cast<void *>(orig);
++        src0               = &src0_lut_orig;
++    }
+     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVQ and MMQ
+     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, cc);
+     if (!use_mmq_few && ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 58e7491..54d98fd 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1546,10 +1546,22 @@ void ggml_cuda_mul_mat_vec_q(
+     GGML_ASSERT(        dst->type  == GGML_TYPE_F32);
+     GGML_ASSERT(!ids || ids->type  == GGML_TYPE_I32); // Optional, used for batched GGML_MUL_MAT_ID.
+ 
+-    GGML_TENSOR_BINARY_OP_LOCALS;
+-
+     cudaStream_t stream = ctx.stream();
+ 
++    // A fused launch (GLU and friends) and a batched MUL_MAT_ID both bypass the LUT
++    // gate below, so a tensor that was repacked in place has to be handed over in its
++    // original byte order.
++    ggml_tensor src0_lut_orig;
++    if ((ids != nullptr || fusion != nullptr) && ggml_cuda_sm60_lut_is_inplace(src0)) {
++        const void * orig = ggml_cuda_sm60_lut_orig(src0, stream);
++        GGML_ASSERT(orig != nullptr);
++        src0_lut_orig      = *src0;
++        src0_lut_orig.data = const_cast<void *>(orig);
++        src0               = &src0_lut_orig;
++    }
++
++    GGML_TENSOR_BINARY_OP_LOCALS;
++
+     const size_t ts_src0 = ggml_type_size(src0->type);
+     const size_t ts_src1 = ggml_type_size(src1->type);
+     const size_t ts_dst  = ggml_type_size(dst->type);
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index bb7c390..e0168d6 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -601,65 +601,65 @@ q5k_lut_mv_pair_kernel(
+ // --------------------------------------------------------------------------
+ // host side: repacked buffer cache + launch
+ // --------------------------------------------------------------------------
+-static std::mutex g_lut_mutex;
+-static std::map<std::pair<const void *, size_t>, void *> g_lut_cache;
++// One entry per repacked tensor. `lut` is the plane layout, `part`/`cnt` the
++// per-launch reduction scratch. When the planes were written over the tensor's own
++// bytes (see sm60_lut_open) `lut == src0->data` and `inplace` is set, so a model
++// does not need 2x its weight bytes to take the LUT path.
++struct sm60_lut_slot {
++    const char * lut     = nullptr;
++    float      * part    = nullptr;
++    int        * cnt     = nullptr;
++    bool         inplace = false;
++};
++
++enum sm60_lut_kind { SM60_LUT_Q4K = 0, SM60_LUT_Q5K = 1, SM60_LUT_Q6K = 2 };
+ 
+-bool ggml_cuda_sm60_lut_available() {
+-    static const bool avail = getenv("GGML_CUDA_NO_SM60_LUT") == nullptr;
+-    return avail;
+-}
++static std::mutex g_lut_mutex;
++static std::map<std::pair<const void *, size_t>, sm60_lut_slot> g_lut_cache;
+ 
+-static const void * q5k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
+-    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++// Staging copy: holds one tensor's original bytes while that tensor is repacked in
++// place, and rebuilds them when a kernel other than the LUT GEMV needs them. It is
++// never grown for a tensor that was repacked in place - it already held that
++// tensor's source - so a rebuild cannot cudaMalloc under a stream capture.
++static void      * g_lut_stage    = nullptr;
++static size_t      g_lut_stage_sz = 0;
+ 
+-    std::lock_guard<std::mutex> lock(g_lut_mutex);
++static bool sm60_lut_inplace() {
++    static const bool v = getenv("GGML_CUDA_NO_SM60_LUT_INPLACE") == nullptr;
++    return v;
++}
+ 
+-    auto it = g_lut_cache.find(key);
+-    if (it != g_lut_cache.end()) {
+-        return it->second;
++static void * sm60_lut_stage(size_t n) {
++    if (g_lut_stage_sz >= n) {
++        return g_lut_stage;
+     }
+-
+-    // cudaMalloc during stream capture would abort the capture: let the caller fall back.
+-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+-    cudaStreamIsCapturing(stream, &cap);
+-    if (cap != cudaStreamCaptureStatusNone) {
+-        if (sm60_lut_verbose()) {
+-            fprintf(stderr, "[sm60-lut] capture in progress, skipping repack of %s\n", src0->name);
+-        }
+-        return nullptr;
++    if (g_lut_stage != nullptr) {
++        cudaFree(g_lut_stage);
++        g_lut_stage    = nullptr;
++        g_lut_stage_sz = 0;
+     }
+-
+-    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
+-    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
+-                               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int);
+-    void * buf = nullptr;
+-    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
++    if (cudaMalloc(&g_lut_stage, n) != cudaSuccess) {
+         cudaGetLastError();
+-        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++        g_lut_stage = nullptr;
+         return nullptr;
+     }
+-    // the arrival-ticket counters must start at zero
+-    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
+-               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int));
++    g_lut_stage_sz = n;
++    return g_lut_stage;
++}
+ 
+-    const int64_t total = (int64_t) nrows * nb;
+-    const int nthreads  = 256;
+-    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
+-    q5k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
+-    if (cudaGetLastError() != cudaSuccess) {
+-        cudaGetLastError();
+-        fprintf(stderr, "[sm60-lut] repack kernel failed for %s, falling back\n", src0->name);
+-        cudaFree(buf);
+-        return nullptr;
+-    }
++// Defined below, after every repack kernel and its inverse.
++static const sm60_lut_slot * sm60_lut_open(
++    sm60_lut_kind kind, const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream);
++static void sm60_lut_repack_launch  (sm60_lut_kind kind, const char * src, char * dst, int nrows, int nb, cudaStream_t stream);
++static void sm60_lut_unrepack_launch(sm60_lut_kind kind, const char * src, char * dst, int nrows, int nb, cudaStream_t stream);
+ 
+-    if (sm60_lut_verbose()) {
+-        fprintf(stderr, "[sm60-lut] repacked %s [%d x %d] -> %zu MB\n",
+-                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
+-    }
++bool ggml_cuda_sm60_lut_available() {
++    static const bool avail = getenv("GGML_CUDA_NO_SM60_LUT") == nullptr;
++    return avail;
++}
+ 
+-    g_lut_cache[key] = buf;
+-    return buf;
++static const sm60_lut_slot * q5k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    return sm60_lut_open(SM60_LUT_Q5K, src0, nrows, nb, stream);
+ }
+ 
+ bool ggml_cuda_q5k_lut_mul_mat_vec(
+@@ -670,10 +670,11 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+     const int nb    = (int) (ne00 / QK_K);
+     const int nqg   = nb * 8;
+ 
+-    const char * lut = (const char *) q5k_lut_get(src0, nrows, nb, stream);
+-    if (lut == nullptr) {
++    const sm60_lut_slot * slot = q5k_lut_get(src0, nrows, nb, stream);
++    if (slot == nullptr) {
+         return false;
+     }
++    const char * lut = slot->lut;
+ 
+     static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+     cudaEvent_t ev0 = nullptr, ev1 = nullptr, evm = nullptr;
+@@ -684,8 +685,8 @@ bool ggml_cuda_q5k_lut_mul_mat_vec(
+         cudaEventRecord(ev0, stream);
+     }
+ 
+-    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
+-    int   * cnt  = (int *) (part + (size_t) nb * nrows);
++    float * part = slot->part;
++    int   * cnt  = slot->cnt;
+ 
+     const dim3 grid((unsigned) q5k_lut_nblocks(nrows), (unsigned) nb, 1);
+     q5k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
+@@ -736,7 +737,10 @@ bool ggml_cuda_q5k_lut_pair_possible(const ggml_tensor * src0_a, const ggml_tens
+     std::lock_guard<std::mutex> lock(g_lut_mutex);
+     const std::pair<const void *, size_t> ka((const void *) src0_a->data, (size_t) ggml_nbytes(src0_a));
+     const std::pair<const void *, size_t> kb((const void *) src0_b->data, (size_t) ggml_nbytes(src0_b));
+-    if (g_lut_cache.count(ka) != 0 && g_lut_cache.count(kb) != 0) {
++    auto ia = g_lut_cache.find(ka);
++    auto ib = g_lut_cache.find(kb);
++    if (ia != g_lut_cache.end() && ib != g_lut_cache.end() &&
++        ia->second.lut != nullptr && ib->second.lut != nullptr) {
+         return true;
+     }
+     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+@@ -763,14 +767,16 @@ bool ggml_cuda_q5k_lut_pair_mul_mat_vec(
+         return false;
+     }
+ 
+-    const char * lut_a = (const char *) q5k_lut_get(src0_a, nrows, nb, stream);
+-    if (lut_a == nullptr) {
++    const sm60_lut_slot * slot_a = q5k_lut_get(src0_a, nrows, nb, stream);
++    if (slot_a == nullptr) {
+         return false;
+     }
+-    const char * lut_b = (const char *) q5k_lut_get(src0_b, nrows, nb, stream);
+-    if (lut_b == nullptr) {
++    const sm60_lut_slot * slot_b = q5k_lut_get(src0_b, nrows, nb, stream);
++    if (slot_b == nullptr) {
+         return false;
+     }
++    const char * lut_a = slot_a->lut;
++    const char * lut_b = slot_b->lut;
+ 
+     static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+@@ -780,10 +786,10 @@ bool ggml_cuda_q5k_lut_pair_mul_mat_vec(
+         cudaEventRecord(ev0, stream);
+     }
+ 
+-    float * part_a = (float *) ((char *) lut_a + (size_t) ggml_nbytes(src0_a));
+-    int   * cnt_a  = (int *) (part_a + (size_t) nb * nrows);
+-    float * part_b = (float *) ((char *) lut_b + (size_t) ggml_nbytes(src0_b));
+-    int   * cnt_b  = (int *) (part_b + (size_t) nb * nrows);
++    float * part_a = slot_a->part;
++    int   * cnt_a  = slot_a->cnt;
++    float * part_b = slot_b->part;
++    int   * cnt_b  = slot_b->cnt;
+ 
+     // Debug: produce the two single-matrix results first and diff the pair launch
+     // against them. Bit equality is expected - the pair kernel runs the same table
+@@ -1120,51 +1126,8 @@ q6k_lut_mv_kernel(
+ // --------------------------------------------------------------------------
+ // Q6_K host side
+ // --------------------------------------------------------------------------
+-static const void * q6k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
+-    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
+-
+-    std::lock_guard<std::mutex> lock(g_lut_mutex);
+-
+-    auto it = g_lut_cache.find(key);
+-    if (it != g_lut_cache.end()) {
+-        return it->second;
+-    }
+-
+-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+-    cudaStreamIsCapturing(stream, &cap);
+-    if (cap != cudaStreamCaptureStatusNone) {
+-        return nullptr;
+-    }
+-
+-    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
+-    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
+-                               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int);
+-    void * buf = nullptr;
+-    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
+-        cudaGetLastError();
+-        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
+-        return nullptr;
+-    }
+-    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
+-               ((size_t) q5k_lut_nblocks(nrows) + 1) * sizeof(int));
+-
+-    const int64_t total = (int64_t) nrows * nb;
+-    const int nthreads  = 256;
+-    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
+-    q6k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
+-    if (cudaGetLastError() != cudaSuccess) {
+-        cudaGetLastError();
+-        fprintf(stderr, "[sm60-lut] Q6_K repack kernel failed for %s, falling back\n", src0->name);
+-        cudaFree(buf);
+-        return nullptr;
+-    }
+-    if (sm60_lut_verbose()) {
+-        fprintf(stderr, "[sm60-lut] repacked Q6_K %s [%d x %d] -> %zu MB\n",
+-                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
+-    }
+-
+-    g_lut_cache[key] = buf;
+-    return buf;
++static const sm60_lut_slot * q6k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    return sm60_lut_open(SM60_LUT_Q6K, src0, nrows, nb, stream);
+ }
+ 
+ bool ggml_cuda_q6k_lut_mul_mat_vec(
+@@ -1174,10 +1137,11 @@ bool ggml_cuda_q6k_lut_mul_mat_vec(
+     const int nrows = (int) ne01;
+     const int nb    = (int) (ne00 / QK_K);
+ 
+-    const char * lut = (const char *) q6k_lut_get(src0, nrows, nb, stream);
+-    if (lut == nullptr) {
++    const sm60_lut_slot * slot = q6k_lut_get(src0, nrows, nb, stream);
++    if (slot == nullptr) {
+         return false;
+     }
++    const char * lut = slot->lut;
+ 
+     static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+@@ -1187,8 +1151,8 @@ bool ggml_cuda_q6k_lut_mul_mat_vec(
+         cudaEventRecord(ev0, stream);
+     }
+ 
+-    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
+-    int   * cnt  = (int *) (part + (size_t) nb * nrows);
++    float * part = slot->part;
++    int   * cnt  = slot->cnt;
+ 
+     const dim3 grid((unsigned) q5k_lut_nblocks(nrows), (unsigned) nb, 1);
+     q6k_lut_mv_kernel<<<grid, Q5K_LUT_THREADS, 0, stream>>>(
+@@ -1471,57 +1435,8 @@ q4k_lut_mv_kernel(
+ // --------------------------------------------------------------------------
+ // Q4_K host side
+ // --------------------------------------------------------------------------
+-static const void * q4k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
+-    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
+-
+-    std::lock_guard<std::mutex> lock(g_lut_mutex);
+-
+-    auto it = g_lut_cache.find(key);
+-    if (it != g_lut_cache.end()) {
+-        return it->second;
+-    }
+-
+-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+-    cudaStreamIsCapturing(stream, &cap);
+-    if (cap != cudaStreamCaptureStatusNone) {
+-        return nullptr;
+-    }
+-
+-    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
+-    const size_t nbytes_work = ((size_t) nb * nrows * sizeof(float)) +
+-                               ((size_t) q4k_lut_nblocks(nrows) + 1) * sizeof(int);
+-    void * buf = nullptr;
+-    if (cudaMalloc(&buf, nbytes_out + nbytes_work) != cudaSuccess) {
+-        cudaGetLastError();
+-        // Cache the negative result: without this, a model whose repacked copy does
+-        // not fit next to the weights (a 27B Q4_K on a 16 GB card, say) retries the
+-        // allocation for every tensor on every token - thousands of failed
+-        // cudaMalloc calls plus stderr writes per token. A nullptr entry makes the
+-        // lookup above return nullptr, i.e. fall back silently from then on.
+-        fprintf(stderr, "[sm60-lut] Q4_K cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
+-        g_lut_cache[key] = nullptr;
+-        return nullptr;
+-    }
+-    cudaMemset((char *) buf + nbytes_out + (size_t) nb * nrows * sizeof(float), 0,
+-               ((size_t) q4k_lut_nblocks(nrows) + 1) * sizeof(int));
+-
+-    const int64_t total = (int64_t) nrows * nb;
+-    const int nthreads  = 256;
+-    const int nblocks   = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
+-    q4k_lut_repack_kernel<<<nblocks, nthreads, 0, stream>>>((const char *) src0->data, (char *) buf, nrows, nb);
+-    if (cudaGetLastError() != cudaSuccess) {
+-        cudaGetLastError();
+-        fprintf(stderr, "[sm60-lut] Q4_K repack kernel failed for %s, falling back\n", src0->name);
+-        cudaFree(buf);
+-        return nullptr;
+-    }
+-    if (sm60_lut_verbose()) {
+-        fprintf(stderr, "[sm60-lut] repacked Q4_K %s [%d x %d] -> %zu MB\n",
+-                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20);
+-    }
+-
+-    g_lut_cache[key] = buf;
+-    return buf;
++static const sm60_lut_slot * q4k_lut_get(const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++    return sm60_lut_open(SM60_LUT_Q4K, src0, nrows, nb, stream);
+ }
+ 
+ bool ggml_cuda_q4k_lut_mul_mat_vec(
+@@ -1531,10 +1446,11 @@ bool ggml_cuda_q4k_lut_mul_mat_vec(
+     const int nrows = (int) ne01;
+     const int nb    = (int) (ne00 / QK_K);
+ 
+-    const char * lut = (const char *) q4k_lut_get(src0, nrows, nb, stream);
+-    if (lut == nullptr) {
++    const sm60_lut_slot * slot = q4k_lut_get(src0, nrows, nb, stream);
++    if (slot == nullptr) {
+         return false;
+     }
++    const char * lut = slot->lut;
+ 
+     static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+@@ -1544,8 +1460,8 @@ bool ggml_cuda_q4k_lut_mul_mat_vec(
+         cudaEventRecord(ev0, stream);
+     }
+ 
+-    float * part = (float *) ((char *) lut + (size_t) ggml_nbytes(src0));
+-    int   * cnt  = (int *) (part + (size_t) nb * nrows);
++    float * part = slot->part;
++    int   * cnt  = slot->cnt;
+ 
+     const dim3 grid((unsigned) q4k_lut_nblocks(nrows), (unsigned) nb, 1);
+     q4k_lut_mv_kernel<<<grid, Q4K_LUT_THREADS, 0, stream>>>(
+@@ -1574,3 +1490,364 @@ bool ggml_cuda_q4k_lut_mul_mat_vec(
+     GGML_UNUSED(ctx);
+     return true;
+ }
++
++// --------------------------------------------------------------------------
++// in-place repack: the plane layout lives in the tensor own allocation
++// --------------------------------------------------------------------------
++// The plane layout is the same size as the source, so keeping both copies costs 2x
++// the weight bytes: on a 27B Q4_K in 16 GB only the first ~75 of 138 tensors could
++// be repacked and the rest fell back, which is where its +8.7% came from. With
++// GGML_CUDA_NO_SM60_LUT_INPLACE unset the planes are written over the source
++// instead, so only the small reduction scratch is newly allocated.
++//
++// The LUT GEMV then owns that memory, and it is the only reader of the plane layout.
++// Prefill goes through mmq or cuBLAS and a batched decode through the stock vec_dot;
++// both need the original byte order, which is why every layout has an exact inverse
++// here. ggml_cuda_sm60_lut_orig() rebuilds it in the staging buffer on demand - one
++// tensor at a time, so the ceiling moves from the sum of repacked tensors to the
++// largest single tensor.
++
++__global__ static void q4k_lut_unrepack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    const int64_t nqg  = (int64_t) 8 * nb;
++    const uint4 * D4   = (const uint4 *) src;
++    const uint4 * DR   = (const uint4 *) (src + nqg * nrows * 16);
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        uint8_t * b = (uint8_t *) dst + ((size_t) row * nb + sb) * sizeof(block_q4_K);
++        *(uint4 *) b = DR[(int64_t) sb * nrows + row];   // d, dmin, 12 B scales
++
++        uint8_t qs[128];
++        for (int k = 0; k < 128; ++k) {
++            qs[k] = 0;
++        }
++        for (int s = 0; s < 8; ++s) {
++            const uint4    a    = D4[(int64_t) (sb * 8 + s) * nrows + row];
++            const uint32_t c[4] = {a.x, a.y, a.z, a.w};
++            const int      off  = 32 * (s >> 1);
++            const int      sh   = (s & 1) * 4;
++            for (int g = 0; g < 4; ++g) {
++                for (int p = 0; p < 8; ++p) {
++                    const uint32_t v = ((c[g] >> ( 0 + p)) & 1u) | (((c[g] >> ( 8 + p)) & 1u) << 1) |
++                                       (((c[g] >> (16 + p)) & 1u) << 2) | (((c[g] >> (24 + p)) & 1u) << 3);
++                    qs[off + 8 * g + p] |= (uint8_t) (v << sh);
++                }
++            }
++        }
++        for (int k = 0; k < 128; ++k) {
++            b[16 + k] = qs[k];
++        }
++    }
++}
++
++__global__ static void q5k_lut_unrepack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    const int64_t nqg  = (int64_t) 8 * nb;
++    const uint4 * D4   = (const uint4 *) src;
++    const uint4 * D5   = (const uint4 *) (src + nqg * nrows * 16);
++    const uint4 * DR   = (const uint4 *) (src + nqg * nrows * 16 + (nqg / 4) * nrows * 16);
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        uint8_t * b = (uint8_t *) dst + ((size_t) row * nb + sb) * sizeof(block_q5_K);
++        *(uint4 *) b = DR[(int64_t) sb * nrows + row];
++
++        const uint4 h0 = D5[(int64_t) (2 * sb + 0) * nrows + row];
++        const uint4 h1 = D5[(int64_t) (2 * sb + 1) * nrows + row];
++        const uint32_t hw[8] = {h0.x, h0.y, h0.z, h0.w, h1.x, h1.y, h1.z, h1.w};
++
++        uint8_t qh[32];
++        uint8_t qs[128];
++        for (int k = 0; k < 32; ++k) {
++            qh[k] = 0;
++        }
++        for (int k = 0; k < 128; ++k) {
++            qs[k] = 0;
++        }
++        for (int s = 0; s < 8; ++s) {
++            const uint4    a    = D4[(int64_t) (sb * 8 + s) * nrows + row];
++            const uint32_t c[4] = {a.x, a.y, a.z, a.w};
++            const int      off  = 32 * (s >> 1);
++            const int      sh   = (s & 1) * 4;
++            for (int g = 0; g < 4; ++g) {
++                for (int p = 0; p < 8; ++p) {
++                    const uint32_t v = ((c[g] >> ( 0 + p)) & 1u) | (((c[g] >> ( 8 + p)) & 1u) << 1) |
++                                       (((c[g] >> (16 + p)) & 1u) << 2) | (((c[g] >> (24 + p)) & 1u) << 3);
++                    qs[off + 8 * g + p] |= (uint8_t) (v << sh);
++                    if ((hw[s] >> (8 * g + p)) & 1u) {
++                        qh[8 * g + p] |= (uint8_t) (1u << s);
++                    }
++                }
++            }
++        }
++        for (int k = 0; k < 32; ++k) {
++            b[16 + k] = qh[k];
++        }
++        for (int k = 0; k < 128; ++k) {
++            b[48 + k] = qs[k];
++        }
++    }
++}
++
++__global__ static void q6k_lut_unrepack_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb) {
++
++    const char * d4  = src;
++    const char * d56 = d4  + (int64_t) nb * 8 * nrows * 16;
++    const char * dS  = d56 + (int64_t) nb * 4 * nrows * 16;
++    const char * dD  = dS  + (int64_t) nb * nrows * 16;
++
++    const int64_t total = (int64_t) nrows * nb;
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int sb  = (int) (i / nrows);
++        const int row = (int) (i % nrows);
++
++        uint8_t * b = (uint8_t *) dst + ((size_t) row * nb + sb) * (size_t) Q6K_LUT_BS;
++
++        uint8_t ql[128];
++        uint8_t qh[64];
++        for (int k = 0; k < 128; ++k) {
++            ql[k] = 0;
++        }
++        for (int k = 0; k < 64; ++k) {
++            qh[k] = 0;
++        }
++        for (int s = 0; s < 8; ++s) {
++            const uint4 a = ((const uint4 *) d4)[(int64_t) (sb * 8 + s) * nrows + row];
++            const uint4 h = ((const uint4 *) d56)[(int64_t) (sb * 4 + (s >> 1)) * nrows + row];
++            // planes 4 and 5 of sub-block s sit in the half of the uint4 that the
++            // repack kernel picked from the parity of s
++            const uint32_t pa = (s & 1) ? h.z : h.x;
++            const uint32_t pb = (s & 1) ? h.w : h.y;
++            const uint32_t c[4] = {a.x, a.y, a.z, a.w};
++
++            const int qd   = s & 3;                       // which pair of qh bits
++            const int half = (s >= 4) ? 1 : 0;            // ql/qh 64/32-byte half
++            const int s32  = (qd == 1 || qd == 3) ? 32 : 0;
++            const int sh   = (qd >= 2) ? 4 : 0;
++
++            for (int gg = 0; gg < 4; ++gg) {
++                for (int j = 0; j < 8; ++j) {
++                    const uint32_t lo = ((c[gg] >> ( 0 + j)) & 1u) | (((c[gg] >> ( 8 + j)) & 1u) << 1) |
++                                        (((c[gg] >> (16 + j)) & 1u) << 2) | (((c[gg] >> (24 + j)) & 1u) << 3);
++                    const uint32_t h4 = (pa >> (8 * gg + j)) & 1u;
++                    const uint32_t h5 = (pb >> (8 * gg + j)) & 1u;
++                    const uint32_t q  = lo | (h4 << 4) | (h5 << 5);
++                    const int      l  = 8 * gg + j;
++                    ql[64 * half + l + s32] |= (uint8_t) ((q & 0xF) << sh);
++                    qh[32 * half + l]       |= (uint8_t) (((q >> 4) & 3u) << (2 * qd));
++                }
++            }
++        }
++        for (int k = 0; k < 128; ++k) {
++            b[k] = ql[k];
++        }
++        for (int k = 0; k < 64; ++k) {
++            b[128 + k] = qh[k];
++        }
++        const uint4          s4    = ((const uint4 *) dS)[(int64_t) sb * nrows + row];
++        const unsigned short dhalf = ((const unsigned short *) dD)[(int64_t) sb * nrows + row];
++        const uint32_t w[4] = {s4.x, s4.y, s4.z, s4.w};
++        for (int t = 0; t < 4; ++t) {
++            for (int j = 0; j < 4; ++j) {
++                b[192 + 4 * t + j] = (uint8_t) ((w[t] >> (8 * j)) & 0xFF);
++            }
++        }
++        b[208] = (uint8_t) (dhalf & 0xFF);
++        b[209] = (uint8_t) (dhalf >> 8);
++    }
++}
++
++static void sm60_lut_repack_launch(sm60_lut_kind kind, const char * src, char * dst,
++                                   int nrows, int nb, cudaStream_t stream) {
++    const int64_t total    = (int64_t) nrows * nb;
++    const int     nthreads = 256;
++    const int     nblocks  = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    switch (kind) {
++        case SM60_LUT_Q4K: q4k_lut_repack_kernel  <<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++        case SM60_LUT_Q5K: q5k_lut_repack_kernel  <<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++        default:           q6k_lut_repack_kernel  <<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++    }
++}
++
++static void sm60_lut_unrepack_launch(sm60_lut_kind kind, const char * src, char * dst,
++                                     int nrows, int nb, cudaStream_t stream) {
++    const int64_t total    = (int64_t) nrows * nb;
++    const int     nthreads = 256;
++    const int     nblocks  = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    switch (kind) {
++        case SM60_LUT_Q4K: q4k_lut_unrepack_kernel<<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++        case SM60_LUT_Q5K: q5k_lut_unrepack_kernel<<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++        default:           q6k_lut_unrepack_kernel<<<nblocks, nthreads, 0, stream>>>(src, dst, nrows, nb); break;
++    }
++}
++
++static sm60_lut_kind sm60_lut_kind_of(const ggml_tensor * src0) {
++    return src0->type == GGML_TYPE_Q4_K ? SM60_LUT_Q4K :
++           src0->type == GGML_TYPE_Q5_K ? SM60_LUT_Q5K : SM60_LUT_Q6K;
++}
++
++static const sm60_lut_slot * sm60_lut_open(
++        sm60_lut_kind kind, const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream) {
++
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it != g_lut_cache.end()) {
++        return it->second.lut != nullptr ? &it->second : nullptr;
++    }
++
++    // cudaMalloc during stream capture would abort the capture: let the caller fall back.
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    if (cap != cudaStreamCaptureStatusNone) {
++        if (sm60_lut_verbose()) {
++            fprintf(stderr, "[sm60-lut] capture in progress, skipping repack of %s\n", src0->name);
++        }
++        return nullptr;
++    }
++
++    const size_t nbytes_out  = (size_t) ggml_nbytes(src0);
++    const int    nblk        = kind == SM60_LUT_Q4K ? q4k_lut_nblocks(nrows) : q5k_lut_nblocks(nrows);
++    const size_t nbytes_part = (size_t) nb * nrows * sizeof(float);
++    const size_t nbytes_cnt  = ((size_t) nblk + 1) * sizeof(int);
++
++    sm60_lut_slot slot;
++
++    void * work = nullptr;
++    if (cudaMalloc(&work, nbytes_part + nbytes_cnt) != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) for the reduction scratch failed, falling back to the stock kernel\n",
++                nbytes_part + nbytes_cnt);
++        g_lut_cache[key] = slot;   // lut == nullptr: attempted once, then silently falls back
++        return nullptr;
++    }
++    CUDA_CHECK(cudaMemsetAsync((char *) work + nbytes_part, 0, nbytes_cnt, stream));
++
++    // In place: the source goes to the staging buffer first and the planes are written
++    // over the tensor itself, so the model never holds two copies of the weights.
++    char       * dst        = nullptr;
++    const char * repack_src = (const char *) src0->data;
++    bool         inplace    = false;
++    if (sm60_lut_inplace()) {
++        void * stage = sm60_lut_stage(nbytes_out);
++        if (stage != nullptr) {
++            CUDA_CHECK(cudaMemcpyAsync(stage, src0->data, nbytes_out, cudaMemcpyDeviceToDevice, stream));
++            repack_src = (const char *) stage;
++            dst        = (char *) src0->data;
++            inplace    = true;
++        }
++    }
++    if (dst == nullptr) {
++        void * blob = nullptr;
++        if (cudaMalloc(&blob, nbytes_out) != cudaSuccess) {
++            cudaGetLastError();
++            // Cache the negative result: without this a model whose repacked copy does
++            // not fit next to the weights retries the allocation for every tensor on
++            // every token.
++            fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++            cudaFree(work);
++            g_lut_cache[key] = slot;
++            return nullptr;
++        }
++        dst = (char *) blob;
++    }
++
++    sm60_lut_repack_launch(kind, repack_src, dst, nrows, nb, stream);
++    if (cudaGetLastError() != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] repack kernel failed for %s, falling back\n", src0->name);
++        if (inplace) {
++            // the tensor has to stay usable by the stock kernels
++            CUDA_CHECK(cudaMemcpyAsync(src0->data, repack_src, nbytes_out, cudaMemcpyDeviceToDevice, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++        } else {
++            cudaFree(dst);
++        }
++        cudaFree(work);
++        return nullptr;
++    }
++
++    // Debug: prove the inverse is exact before relying on it for prefill.
++    static const bool inplace_check = getenv("GGML_CUDA_SM60_LUT_INPLACE_CHECK") != nullptr;
++    if (inplace && inplace_check) {
++        void * back = nullptr;
++        if (cudaMalloc(&back, nbytes_out) == cudaSuccess) {
++            sm60_lut_unrepack_launch(kind, dst, (char *) back, nrows, nb, stream);
++            std::vector<char> h0(nbytes_out), h1(nbytes_out);
++            CUDA_CHECK(cudaMemcpy(h0.data(), repack_src, nbytes_out, cudaMemcpyDeviceToHost));
++            CUDA_CHECK(cudaMemcpy(h1.data(), back,      nbytes_out, cudaMemcpyDeviceToHost));
++            size_t bad = 0;
++            for (size_t i = 0; i < nbytes_out; ++i) {
++                if (h0[i] != h1[i]) {
++                    bad++;
++                }
++            }
++            fprintf(stderr, "[lut-inplace] %-30s %8zu B  bytediff=%zu\n", src0->name, nbytes_out, bad);
++            cudaFree(back);
++        } else {
++            cudaGetLastError();
++        }
++    }
++
++    if (sm60_lut_verbose()) {
++        fprintf(stderr, "[sm60-lut] repacked %s %s [%d x %d] -> %zu MB%s\n",
++                kind == SM60_LUT_Q4K ? "Q4_K" : kind == SM60_LUT_Q5K ? "Q5_K" : "Q6_K",
++                src0->name, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20,
++                inplace ? " (in place)" : " (second copy)");
++    }
++
++    slot.lut     = dst;
++    slot.part    = (float *) work;
++    slot.cnt     = (int *) ((char *) work + nbytes_part);
++    slot.inplace = inplace;
++    g_lut_cache[key] = slot;
++    return &g_lut_cache[key];
++}
++
++bool ggml_cuda_sm60_lut_is_inplace(const ggml_tensor * src0) {
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++    auto it = g_lut_cache.find(key);
++    return it != g_lut_cache.end() && it->second.inplace && it->second.lut != nullptr;
++}
++
++const void * ggml_cuda_sm60_lut_orig(const ggml_tensor * src0, cudaStream_t stream) {
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it == g_lut_cache.end() || !it->second.inplace || it->second.lut == nullptr) {
++        return src0->data;
++    }
++
++    const size_t n = (size_t) ggml_nbytes(src0);
++    if (g_lut_stage_sz < n) {
++        // cannot happen: repacking this tensor in place sized the staging buffer to it
++        fprintf(stderr, "[sm60-lut] internal error: staging buffer too small for %s (%zu < %zu)\n",
++                src0->name, g_lut_stage_sz, n);
++        return nullptr;
++    }
++
++    sm60_lut_unrepack_launch(sm60_lut_kind_of(src0), (const char *) src0->data, (char *) g_lut_stage,
++                             (int) src0->ne[1], (int) (src0->ne[0] / QK_K), stream);
++    return g_lut_stage;
++}
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+index ca42f7d..b2c9cbc 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cuh
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -44,3 +44,14 @@ bool ggml_cuda_q5k_lut_pair_possible(const ggml_tensor * src0_a, const ggml_tens
+ bool ggml_cuda_q4k_lut_mul_mat_vec(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
+     float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);
++
++// True when this tensor was repacked over its own bytes, i.e. src0->data now holds
++// the plane layout instead of block_qX_K. Only the LUT GEMV may read it; every other
++// kernel must go through ggml_cuda_sm60_lut_orig() first.
++bool ggml_cuda_sm60_lut_is_inplace(const ggml_tensor * src0);
++
++// Original byte order of src0. Returns src0->data unchanged when the tensor was not
++// repacked in place, otherwise rebuilds the block_qX_K layout in the shared staging
++// buffer (one tensor at a time) and returns that. Returns nullptr only on an internal
++// error. The pointer is valid until the next call for a different tensor.
++const void * ggml_cuda_sm60_lut_orig(const ggml_tensor * src0, cudaStream_t stream);
