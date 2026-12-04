@@ -1,0 +1,719 @@
+From c842a12ea0ad99d0742f0f6f04470246cd19cf25 Mon Sep 17 00:00:00 2001
+From: sm60-lut <sm60-lut@localhost>
+Date: Thu, 3 Dec 2026 22:29:27 -0600
+Subject: [PATCH] ggml-cuda: add the sm_60 Q4_K bit-plane LUT GEMV for MoE
+ experts (MUL_MAT_ID)
+
+Decode of a MoE model pushes one token through nchannels_dst expert slices per
+layer, and each slice is the shape the LUT already wins on (one activation vector
+against a tall thin Q4_K matrix). This adds the expert-aware variant:
+
+  * q4k_lut_repack_moe_kernel repacks every one of ne02 contiguous expert slices in
+    place, each at its own nb[2] stride, in the existing 144 B / 256 weights plane
+    layout. Per-slice byte offsets are unchanged, so the in-place guarantee and the
+    staging buffer keep working.
+  * q4k_lut_moe_mv_kernel is the dense matvec with the destination column as a grid
+    dimension: the slice base comes from ids[channel_dst], the q8_1 vector from
+    channel_dst % nchannels_y, and the reduction scratch/counters are per column
+    because two columns can select different experts.
+  * ggml_cuda_q4k_lut_mul_mat_id drives it, ggml_cuda_sm60_lut_orig rebuilt every
+    expert slice so the batched/mmq/fallback paths still read block_q4_K, and
+    ggml_cuda_mul_mat_id hands those paths the rebuilt bytes.
+
+Gated to cc 600, GGML_TYPE_Q4_K, one destination token (ncols_dst == 1), contiguous
+src0, ne00 % 256 == 0, ne01 >= 1024, no fusion (gate/up or shared expert), and
+GGML_CUDA_NO_SM60_LUT_Q4K_MOE unset. GGML_CUDA_SM60_LUT_CHECK additionally diffs
+it against the stock MUL_MAT_ID kernel for the first three dispatches.
+---
+ ggml/src/ggml-cuda/ggml-cuda.cu |  20 ++
+ ggml/src/ggml-cuda/mmvq.cu      |  79 +++++-
+ ggml/src/ggml-cuda/q5k-lut.cu   | 463 +++++++++++++++++++++++++++++++-
+ ggml/src/ggml-cuda/q5k-lut.cuh  |  11 +
+ 4 files changed, 569 insertions(+), 4 deletions(-)
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 2a8be6a..9f66eb7 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2422,6 +2422,24 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+ 
++    // An sm_60 LUT tensor keeps the bit-plane layout over its own bytes after the first
++    // decode step, and only the LUT GEMV inside mul_mat_vec_q below reads that layout.
++    // mmq, mmf and the sorted fallback all parse block_q4_K, so they are handed the
++    // rebuilt original bytes; mul_mat_vec_q itself does this for its own paths.
++    ggml_tensor src0_lut_orig_id;
++    const auto use_orig_src0 = [&]() {
++        if (!ggml_cuda_sm60_lut_is_inplace(src0)) {
++            return;
++        }
++        const void * orig = ggml_cuda_sm60_lut_orig(src0, ctx.stream());
++        if (orig == nullptr) {
++            GGML_ABORT("sm_60 LUT: could not rebuild the original weights of %s", src0->name);
++        }
++        src0_lut_orig_id      = *src0;
++        src0_lut_orig_id.data = const_cast<void *>(orig);
++        src0                  = &src0_lut_orig_id;
++    };
++
+     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
+     if (src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+         static_assert(MMVQ_MAX_BATCH_SIZE == MMVF_MAX_BATCH_SIZE);
+@@ -2440,6 +2458,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+             }
+         }
+ 
++        use_orig_src0();
+         if (ggml_cuda_should_use_mmq(src0->type, cc, ne12, /*n_experts=*/ne02)) {
+             ggml_cuda_mul_mat_q(ctx, src0, src1, ids, dst);
+             return;
+@@ -2454,6 +2473,7 @@ static void ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor *
+     // note: this path should not be reached when recording CUDA graphs, because it requires stream synchronization
+     GGML_ASSERT(ggml_cuda_mul_mat_id_needs_sync(dst, cc));
+     cudaStream_t stream = ctx.stream();
++    use_orig_src0();
+ 
+     GGML_ASSERT(nb12 % nb11 == 0);
+     GGML_ASSERT(nb2  % nb1  == 0);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index b0ac810..0395190 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1466,11 +1466,23 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     cudaStream_t stream = ctx.stream();
+ 
++    // sm_60 Q4_K LUT GEMV for MUL_MAT_ID (MoE). Decode pushes one token through
++    // nchannels_dst expert slices per layer and each slice is exactly the shape the LUT
++    // wins on: one activation vector against a tall thin matrix. Decided up here, before
++    // the byte-order fallback below, because this is the one MoE path that reads the
++    // plane layout.
++    static const bool q4k_moe_lut_off = getenv("GGML_CUDA_NO_SM60_LUT_Q4K_MOE") != nullptr;
++    const bool moe_lut = !q4k_moe_lut_off && ids != nullptr && fusion == nullptr &&
++        src0->type == GGML_TYPE_Q4_K && src0->ne[0] % QK_K == 0 && src0->ne[1] >= 1024 &&
++        src0->ne[2] >= 1 && src0->ne[3] == 1 && dst->ne[2] == 1 &&
++        ggml_is_contiguous(src0) && ggml_cuda_sm60_lut_available() &&
++        ggml_cuda_info().devices[ggml_cuda_get_device()].cc == GGML_CUDA_CC_PASCAL;
++
+     // A fused launch (GLU and friends) and a batched MUL_MAT_ID both bypass the LUT
+-    // gate below, so a tensor that was repacked in place has to be handed over in its
++    // gates, so a tensor that was repacked in place has to be handed over in its
+     // original byte order.
+     ggml_tensor src0_lut_orig;
+-    if ((ids != nullptr || fusion != nullptr) && ggml_cuda_sm60_lut_is_inplace(src0)) {
++    if (!moe_lut && (ids != nullptr || fusion != nullptr) && ggml_cuda_sm60_lut_is_inplace(src0)) {
+         const void * orig = ggml_cuda_sm60_lut_orig(src0, stream);
+         GGML_ASSERT(orig != nullptr);
+         src0_lut_orig      = *src0;
+@@ -1596,6 +1608,69 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    if (moe_lut) {
++        const int nchan_dst = (int) ne1;
++        static const bool lut_check = getenv("GGML_CUDA_SM60_LUT_CHECK") != nullptr;
++        static int n_check = 0;
++        if (lut_check && n_check < 3 && nchan_dst > 0) {
++            n_check++;
++            float * ref = nullptr;
++            if (cudaMalloc(&ref, (size_t) nchan_dst * ne01 * sizeof(float)) == cudaSuccess) {
++                // The stock kernel reads block_q4_K, so rebuild the source when this
++                // tensor was already repacked in place by an earlier dispatch; the
++                // reference is laid out contiguously, one column per expert slot.
++                const void * ref_w = ggml_cuda_sm60_lut_orig(src0, stream);
++                mul_mat_vec_q_switch_type(
++                    ref_w, src0->type, src1_q8_1.get(), ids_d, fusion_local, ref, (int) ne00,
++                    (int) ne01, 1,               (int) s01, (int) stride_col_y, (int) ne01,
++                    (int) ne02, (int) ne11, nchan_dst, (int) s02, (int) stride_channel_y, (int) ne01,
++                    (int) ne03, (int) ne3,  (int) s03, (int) s13, (int) s3,              (int) ids_stride, stream);
++                ggml_cuda_q4k_lut_mul_mat_id(ctx, src0, src1_q8_1.get(), ids_d, dst_d,
++                                            ne00, ne01, nchan_dst, stride_channel_dst, stride_channel_y,
++                                            (int) ne11, stream);
++                CUDA_CHECK(cudaStreamSynchronize(stream));
++                const size_t n = (size_t) nchan_dst * ne01;
++                std::vector<float> h_ref(n), h_lut(n);
++                CUDA_CHECK(cudaMemcpy(h_ref.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost));
++                for (int c = 0; c < nchan_dst; ++c) {
++                    CUDA_CHECK(cudaMemcpy(h_lut.data() + (size_t) c * ne01, dst_d + c * stride_channel_dst,
++                                          (size_t) ne01 * sizeof(float), cudaMemcpyDeviceToHost));
++                }
++                double maxabs = 0.0, maxrel = 0.0, sum2 = 0.0;
++                int nbad = 0, nbad5 = 0;
++                for (size_t i = 0; i < n; ++i) {
++                    const double a = h_ref[i], b = h_lut[i];
++                    const double da = std::fabs(a - b);
++                    maxabs = std::max(maxabs, da);
++                    maxrel = std::max(maxrel, std::fabs(a) > 0 ? da / std::fabs(a) : da);
++                    sum2 += da * da;
++                    if (da > 1e-3 * (1.0 + std::fabs(a))) nbad++;
++                    if (da > 1e-5) nbad5++;
++                }
++                fprintf(stderr, "[lut-check q4k-moe] %-24s ch=%d n=%lld maxabs=%.6g maxrel=%.3g rms=%.6g nbad=%d nbad5=%d ref[0]=%g lut[0]=%g\n",
++                        src0->name, nchan_dst, (long long) n, maxabs, maxrel,
++                        std::sqrt(sum2 / (double) n), nbad, nbad5, h_ref[0], h_lut[0]);
++                cudaFree(ref);
++                return;
++            }
++            cudaGetLastError();
++        }
++        if (ggml_cuda_q4k_lut_mul_mat_id(ctx, src0, src1_q8_1.get(), ids_d, dst_d,
++                                        ne00, ne01, nchan_dst, stride_channel_dst, stride_channel_y,
++                                        (int) ne11, stream)) {
++            return;
++        }
++        // Falling back: an earlier token may have repacked this tensor in place, so the
++        // stock kernel must not read the plane layout.
++        if (ggml_cuda_sm60_lut_is_inplace(src0)) {
++            const void * orig = ggml_cuda_sm60_lut_orig(src0, stream);
++            GGML_ASSERT(orig != nullptr);
++            src0_lut_orig      = *src0;
++            src0_lut_orig.data = const_cast<void *>(orig);
++            src0               = &src0_lut_orig;
++        }
++    }
++
+     static const bool mmvq_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
+     cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+     if (mmvq_timing && !ids) {
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cu b/ggml/src/ggml-cuda/q5k-lut.cu
+index 570337c..ed4ba0d 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cu
++++ b/ggml/src/ggml-cuda/q5k-lut.cu
+@@ -610,6 +610,7 @@ struct sm60_lut_slot {
+     float      * part    = nullptr;
+     int        * cnt     = nullptr;
+     bool         inplace = false;
++    int          chan    = 0;    // destination columns the reduction scratch holds (MoE only)
+ };
+ 
+ enum sm60_lut_kind { SM60_LUT_Q4K = 0, SM60_LUT_Q5K = 1, SM60_LUT_Q6K = 2, SM60_LUT_Q3K = 3 };
+@@ -650,7 +651,13 @@ static void * sm60_lut_stage(size_t n) {
+ // Defined below, after every repack kernel and its inverse.
+ static const sm60_lut_slot * sm60_lut_open(
+     sm60_lut_kind kind, const ggml_tensor * src0, int nrows, int nb, cudaStream_t stream);
++// Expert-aware variant: repacks every one of nchannels contiguous expert slices in
++// place and sizes the reduction scratch for that many destination columns.
++static const sm60_lut_slot * sm60_lut_open_moe(
++    sm60_lut_kind kind, const ggml_tensor * src0, int nrows, int nb, int nchannels, cudaStream_t stream);
+ static void sm60_lut_repack_launch  (sm60_lut_kind kind, const char * src, char * dst, int nrows, int nb, cudaStream_t stream);
++static void sm60_lut_repack_launch_moe(sm60_lut_kind kind, const char * src, char * dst, int nrows, int nb,
++                                       int nchannels, int64_t expert_bytes, cudaStream_t stream);
+ static void sm60_lut_unrepack_launch(sm60_lut_kind kind, const char * src, char * dst, int nrows, int nb, cudaStream_t stream);
+ 
+ bool ggml_cuda_sm60_lut_available() {
+@@ -1440,6 +1447,258 @@ q4k_lut_mv_kernel(
+     }
+ }
+ 
++// --------------------------------------------------------------------------
++// Q4_K MoE (MUL_MAT_ID): the same repack and matvec, expert slice by expert slice
++// --------------------------------------------------------------------------
++// A MoE weight is a contiguous 3-D tensor [ne00 = k, ne01 = rows, ne02 = experts],
++// so expert c starts at c*nb[2] bytes and inside that slice the blocks sit exactly
++// like a dense matrix of ne01 rows x nb blocks. The repack is therefore the dense
++// repack applied independently to every slice - same 144 B per 256 weights, same
++// in-place guarantee, per-slice byte offsets unchanged - and the matvec is the
++// dense matvec with the slice base taken from ids[channel_dst].
++//
++// Unlike the dense kernel the destination column is a grid dimension and the
++// reduction scratch is per column, because two columns of one launch can select
++// different experts of the same tensor.
++__global__ static void q4k_lut_repack_moe_kernel(
++        const char * __restrict__ src, char * __restrict__ dst,
++        const int nrows, const int nb, const int nchannels, const int64_t expert_bytes) {
++
++    const int64_t nqg   = (int64_t) 8 * nb;
++    const int64_t persl = (int64_t) nrows * nb;
++    const int64_t total = persl * nchannels;
++
++    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total;
++         i += (int64_t) gridDim.x * blockDim.x) {
++        const int     c   = (int) (i / persl);
++        const int64_t rem = i - (int64_t) c * persl;
++        const int     sb  = (int) (rem / nrows);
++        const int     row = (int) (rem % nrows);
++
++        const char * s    = src + (int64_t) c * expert_bytes;
++        char       * dst4 = dst + (int64_t) c * expert_bytes;
++        char       * dstR = dst4 + nqg * nrows * 16;
++
++        const uint8_t * b  = (const uint8_t *) s + ((size_t) row * nb + sb) * sizeof(block_q4_K);
++        const uint8_t * qs = b + 16;           // low nibbles, 128 B
++
++        uint4 a4[8];
++
++        for (int t = 0; t < 8; ++t) {          // t = sub-block of 32 = one LUT group-of-32
++            const uint8_t * ql = qs + 32 * (t >> 1);
++            const int half = t & 1;
++
++            uint32_t w[4] = {0, 0, 0, 0};
++            for (int g = 0; g < 4; ++g) {
++                for (int p = 0; p < 8; ++p) {
++                    const int k = 8 * g + p;
++                    const uint8_t q = ql[k];
++                    const int v  = half ? (q >> 4) : (q & 0xF);
++                    w[g] |= (uint32_t) ((v >> 0) & 1) << (0 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 1) & 1) << (1 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 2) & 1) << (2 * 8 + p);
++                    w[g] |= (uint32_t) ((v >> 3) & 1) << (3 * 8 + p);
++                }
++            }
++            a4[t] = make_uint4(w[0], w[1], w[2], w[3]);
++        }
++
++        const int64_t qg0 = (int64_t) sb * 8;
++        #pragma unroll
++        for (int t = 0; t < 8; ++t) {
++            ((uint4 *) dst4)[(qg0 + t) * nrows + row] = a4[t];
++        }
++        ((uint4 *) dstR)[(int64_t) sb * nrows + row] = *((const uint4 *) b);
++    }
++}
++
++__global__ void __launch_bounds__(Q4K_LUT_THREADS, Q4K_LUT_MINB)
++q4k_lut_moe_mv_kernel(
++        const char * __restrict__ lut,
++        const block_q8_1 * __restrict__ y,
++        const int32_t * __restrict__ ids,
++        float * __restrict__ dst,
++        float * __restrict__ part,
++        int * __restrict__ cnt,
++        const int nrows, const int nb,
++        const int64_t expert_bytes,
++        const int64_t y_chan_stride,
++        const int64_t dst_chan_stride,
++        const int nchannels_y) {
++
++    __shared__ float tbl[Q4K_LUT_BATCH][Q4K_LUT_COPIES][4][Q4K_LUT_TBLP];
++    __shared__ float ab [Q4K_LUT_BATCH][4][2][16];
++
++    const int tid  = threadIdx.x;
++    const int tb   = tid & (Q5K_LUT_TBLT - 1);
++    const int sb   = blockIdx.y;
++    const int row0 = blockIdx.x * Q4K_LUT_ROWS + tid;
++
++    // This launch's destination column: one expert (ids), one token column of y.
++    const int chan   = blockIdx.z;
++    const int chan_x = (int) ids[chan];
++
++    const char        * lutz = lut + (int64_t) chan_x * expert_bytes;
++    const block_q8_1  * yz   = y + (int64_t) (nchannels_y > 1 ? chan % nchannels_y : 0) * y_chan_stride;
++    float             * dstz = dst + (int64_t) chan * dst_chan_stride;
++    float             * partz = part + (int64_t) chan * nb * nrows;
++    int               * cntz  = cnt  + (int64_t) chan * ((nrows + Q4K_LUT_ROWS - 1) / Q4K_LUT_ROWS);
++
++    const uint4 * W4 = (const uint4 *) lutz;
++    const uint4 * RS = (const uint4 *) (lutz + (int64_t) 8 * nb * nrows * 16);
++
++    uint4    w4[Q4K_LUT_RPL][8];
++    uint4    res[Q4K_LUT_RPL];
++    bool     act[Q4K_LUT_RPL];
++
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q4K_LUT_THREADS;
++        act[r] = row < nrows;
++        if (act[r]) {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = W4[(int64_t) (sb * 8 + s) * nrows + row];
++            }
++            res[r] = RS[(int64_t) sb * nrows + row];
++        } else {
++            #pragma unroll
++            for (int s = 0; s < 8; ++s) {
++                w4[r][s] = make_uint4(0, 0, 0, 0);
++            }
++            res[r] = make_uint4(0, 0, 0, 0);
++        }
++    }
++
++    float d   [Q4K_LUT_RPL];
++    float dmin[Q4K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        d[r]    = __half2float(__ushort_as_half((unsigned short) (res[r].x & 0xFFFFu)));
++        dmin[r] = __half2float(__ushort_as_half((unsigned short) (res[r].x >> 16)));
++    }
++
++    const int qg_base = sb * 8;
++
++    const int bb  = tb >> 7;
++    const int t2  = tb & 127;
++    const int ag  = t2 >> 5, ah = (t2 >> 4) & 1, aj = t2 & 15;
++    const int jlo = tb & 15, jhi = tb >> 4;
++    const int cp  = tid & (Q4K_LUT_COPIES - 1);
++
++    float acc[Q4K_LUT_RPL];
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        acc[r] = 0.0f;
++    }
++
++    #pragma unroll
++    for (int s0 = 0; s0 < 8; s0 += Q4K_LUT_BATCH) {
++        // ---- phase A: 128 lanes per sub-block x 16 subset sums
++        #pragma unroll
++        for (int k = bb; k < Q4K_LUT_BATCH; k += 2) {
++            const uint32_t xw = *(const uint32_t *) (yz[qg_base + s0 + k].qs + 8 * ag + 4 * ah);
++            const float x0 = (float) (int) (int8_t) ( xw        & 0xFF);
++            const float x1 = (float) (int) (int8_t) ((xw >>  8) & 0xFF);
++            const float x2 = (float) (int) (int8_t) ((xw >> 16) & 0xFF);
++            const float x3 = (float) (int) (int8_t) ( xw >> 24);
++            ab[k][ag][ah][aj] = ((aj & 1) ? x0 : 0.0f) + ((aj & 2) ? x1 : 0.0f) +
++                                ((aj & 4) ? x2 : 0.0f) + ((aj & 8) ? x3 : 0.0f);
++        }
++        __syncthreads();
++
++        // ---- phase B: 4 merges per sub-block
++        #pragma unroll
++        for (int j = 0; j < Q4K_LUT_BATCH; ++j) {
++            const float v0 = ab[j][0][0][jlo] + ab[j][0][1][jhi];
++            const float v1 = ab[j][1][0][jlo] + ab[j][1][1][jhi];
++            const float v2 = ab[j][2][0][jlo] + ab[j][2][1][jhi];
++            const float v3 = ab[j][3][0][jlo] + ab[j][3][1][jhi];
++            #pragma unroll
++            for (int c = 0; c < Q4K_LUT_COPIES; ++c) {
++                tbl[j][c][0][tb] = v0;
++                tbl[j][c][1][tb] = v1;
++                tbl[j][c][2][tb] = v2;
++                tbl[j][c][3][tb] = v3;
++            }
++        }
++        __syncthreads();
++
++        // ---- dot products for the batch
++        #pragma unroll
++        for (int j = 0; j < Q4K_LUT_BATCH; ++j) {
++            const int s  = s0 + j;
++            const int qg = qg_base + s;
++            const float d8 = __low2float(yz[qg].ds);
++            #pragma unroll
++            for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++                if (act[r]) {
++                    unsigned sc, mm;
++                    lut_scale_min(s, res[r].y, res[r].z, res[r].w, sc, mm);
++                    const float c1 = d[r]    * (float) sc;
++                    const float c2 = dmin[r] * (float) mm;
++
++                    const uint4    w = w4[r][s];
++                    const uint32_t wg[4] = {w.x, w.y, w.z, w.w};
++                    float dot = 0.0f;
++                    #pragma unroll
++                    for (int g = 0; g < 4; ++g) {
++                        const uint32_t v = wg[g];
++                        dot = fmaf(8.0f, tbl[j][cp][g][ v >> 24],
++                              fmaf(4.0f, tbl[j][cp][g][(v >> 16) & 0xFF],
++                              fmaf(2.0f, tbl[j][cp][g][(v >>  8) & 0xFF],
++                                         tbl[j][cp][g][ v        & 0xFF] + dot)));
++                    }
++                    // T[255] is the sum of the 8 activations, so this is the group's sum of x
++                    const float sx = (tbl[j][cp][0][255] + tbl[j][cp][1][255]) +
++                                     (tbl[j][cp][2][255] + tbl[j][cp][3][255]);
++
++                    acc[r] = fmaf(d8, fmaf(c1, dot, -c2 * sx), acc[r]);
++                }
++            }
++        }
++    }
++
++    #pragma unroll
++    for (int r = 0; r < Q4K_LUT_RPL; ++r) {
++        const int row = row0 + r * Q4K_LUT_THREADS;
++        if (act[r]) {
++            if (nb == 1) {
++                dstz[row] = acc[r];
++            } else {
++                partz[(int64_t) sb * nrows + row] = acc[r];
++            }
++        }
++    }
++
++    if (nb > 1) {
++        __shared__ int s_last;
++        __threadfence();
++        __syncthreads();
++        if (tid == 0) {
++            const int prev = atomicAdd(&cntz[blockIdx.x], 1);
++            s_last = (prev == nb - 1) ? 1 : 0;
++            if (s_last) {
++                cntz[blockIdx.x] = 0;   // reset for the next launch
++            }
++        }
++        __syncthreads();
++        if (s_last) {
++            float * out = dstz + (int64_t) blockIdx.x * Q4K_LUT_ROWS;
++            const int n = min(Q4K_LUT_ROWS, nrows - blockIdx.x * Q4K_LUT_ROWS);
++            for (int i = tid; i < n; i += Q4K_LUT_THREADS) {
++                const int64_t off = (int64_t) blockIdx.x * Q4K_LUT_ROWS + i;
++                float v = partz[off];
++                #pragma unroll 4
++                for (int s = 1; s < nb; ++s) {
++                    v += partz[(int64_t) s * nrows + off];
++                }
++                out[i] = v;
++            }
++        }
++    }
++}
++
+ // --------------------------------------------------------------------------
+ // Q4_K host side
+ // --------------------------------------------------------------------------
+@@ -1499,6 +1758,69 @@ bool ggml_cuda_q4k_lut_mul_mat_vec(
+     return true;
+ }
+ 
++// --------------------------------------------------------------------------
++// Q4_K MoE host side: one launch per (destination column, expert, K block)
++// --------------------------------------------------------------------------
++static const sm60_lut_slot * q4k_lut_get_moe(const ggml_tensor * src0, int nrows, int nb,
++                                             int nchannels, cudaStream_t stream) {
++    return sm60_lut_open_moe(SM60_LUT_Q4K, src0, nrows, nb, nchannels, stream);
++}
++
++bool ggml_cuda_q4k_lut_mul_mat_id(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++        const int32_t * ids, float * dst,
++        int64_t ne00, int64_t ne01, int nchannels_dst,
++        int64_t stride_channel_dst, int64_t stride_channel_y, int nchannels_y,
++        cudaStream_t stream) {
++
++    const int nrows = (int) ne01;
++    const int nb    = (int) (ne00 / QK_K);
++    const int nblk  = q4k_lut_nblocks(nrows);
++
++    if (nchannels_dst <= 0 || nb <= 0) {
++        return false;
++    }
++
++    const sm60_lut_slot * slot = q4k_lut_get_moe(src0, nrows, nb, nchannels_dst, stream);
++    if (slot == nullptr) {
++        return false;
++    }
++
++    const int64_t expert_bytes = (int64_t) src0->nb[2];
++
++    static const bool lut_timing = getenv("GGML_CUDA_SM60_LUT_TIMING") != nullptr;
++    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
++    if (lut_timing) {
++        cudaEventCreate(&ev0);
++        cudaEventCreate(&ev1);
++        cudaEventRecord(ev0, stream);
++    }
++
++    const dim3 grid((unsigned) nblk, (unsigned) nb, (unsigned) nchannels_dst);
++    q4k_lut_moe_mv_kernel<<<grid, Q4K_LUT_THREADS, 0, stream>>>(
++        slot->lut, (const block_q8_1 *) src1_q8_1, ids, dst, slot->part, slot->cnt,
++        nrows, nb, expert_bytes, stride_channel_y, stride_channel_dst, nchannels_y);
++    CUDA_CHECK(cudaGetLastError());
++
++    if (lut_timing) {
++        cudaEventRecord(ev1, stream);
++        if (cudaEventSynchronize(ev1) == cudaSuccess) {
++            float ms = 0.0f;
++            cudaEventElapsedTime(&ms, ev0, ev1);
++            const double bytes = (double) nchannels_dst * nrows * 144.0 * nb;
++            fprintf(stderr, "[mv-time ] %-28s rows=%5d nb=%d ch=%2d  %7.3f ms  %6.1f GB/s q4k-moe\n",
++                    src0->name, nrows, nb, nchannels_dst, ms, ms > 0 ? bytes / ms / 1e6 : 0.0);
++        } else {
++            cudaGetLastError();
++        }
++        cudaEventDestroy(ev0);
++        cudaEventDestroy(ev1);
++    }
++
++    GGML_UNUSED(ctx);
++    return true;
++}
++
+ // --------------------------------------------------------------------------
+ // Q3_K: three bit-planes, no min term, 110 B per 256 weights
+ // --------------------------------------------------------------------------
+@@ -2135,6 +2457,17 @@ static void sm60_lut_repack_launch(sm60_lut_kind kind, const char * src, char *
+     }
+ }
+ 
++static void sm60_lut_repack_launch_moe(sm60_lut_kind kind, const char * src, char * dst,
++                                       int nrows, int nb, int nchannels, int64_t expert_bytes,
++                                       cudaStream_t stream) {
++    GGML_ASSERT(kind == SM60_LUT_Q4K);
++    const int64_t total    = (int64_t) nrows * nb * nchannels;
++    const int     nthreads = 256;
++    const int     nblocks  = (int) std::min<int64_t>(4096, (total + nthreads - 1) / nthreads);
++    q4k_lut_repack_moe_kernel<<<nblocks, nthreads, 0, stream>>>(
++        src, dst, nrows, nb, nchannels, expert_bytes);
++}
++
+ static void sm60_lut_unrepack_launch(sm60_lut_kind kind, const char * src, char * dst,
+                                      int nrows, int nb, cudaStream_t stream) {
+     const int64_t total    = (int64_t) nrows * nb;
+@@ -2281,6 +2614,118 @@ static const sm60_lut_slot * sm60_lut_open(
+     return &g_lut_cache[key];
+ }
+ 
++// Expert-aware open. Same cache and the same in-place guarantee as sm60_lut_open, but
++// the repack covers every expert slice of the 3-D weight and the reduction scratch is
++// sized for `nchannels` destination columns, since each column of a MoE launch picks
++// its own expert and therefore needs its own partial sums.
++static const sm60_lut_slot * sm60_lut_open_moe(
++        sm60_lut_kind kind, const ggml_tensor * src0, int nrows, int nb, int nchannels,
++        cudaStream_t stream) {
++
++    GGML_ASSERT(kind == SM60_LUT_Q4K);
++    GGML_ASSERT(ggml_is_contiguous(src0));
++
++    const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
++
++    std::lock_guard<std::mutex> lock(g_lut_mutex);
++
++    auto it = g_lut_cache.find(key);
++    if (it != g_lut_cache.end()) {
++        // A later batch can use more expert slots than the first one did, and the
++        // scratch was sized for the first, so only serve the request when it fits.
++        if (it->second.lut == nullptr || it->second.chan < nchannels) {
++            return nullptr;
++        }
++        return &it->second;
++    }
++
++    // cudaMalloc during stream capture would abort the capture: let the caller fall back.
++    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++    cudaStreamIsCapturing(stream, &cap);
++    if (cap != cudaStreamCaptureStatusNone) {
++        if (sm60_lut_verbose()) {
++            fprintf(stderr, "[sm60-lut] capture in progress, skipping repack of %s\n", src0->name);
++        }
++        return nullptr;
++    }
++
++    const int     ne02       = (int) src0->ne[2];
++    const int64_t eb         = (int64_t) src0->nb[2];
++    const size_t  nbytes_out = (size_t) ggml_nbytes(src0);
++    const int     nblk       = q4k_lut_nblocks(nrows);
++    const size_t  nbytes_part = (size_t) nchannels * nb * nrows * sizeof(float);
++    const size_t  nbytes_cnt  = ((size_t) nchannels * nblk + 1) * sizeof(int);
++
++    if (ne02 <= 0 || eb <= 0 || (size_t) ne02 * (size_t) eb != nbytes_out) {
++        fprintf(stderr, "[sm60-lut] %s is not a contiguous stack of expert slices, falling back\n", src0->name);
++        return nullptr;
++    }
++
++    sm60_lut_slot slot;
++
++    void * work = nullptr;
++    if (cudaMalloc(&work, nbytes_part + nbytes_cnt) != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) for the reduction scratch failed, falling back to the stock kernel\n",
++                nbytes_part + nbytes_cnt);
++        g_lut_cache[key] = slot;
++        return nullptr;
++    }
++    CUDA_CHECK(cudaMemsetAsync((char *) work + nbytes_part, 0, nbytes_cnt, stream));
++
++    char       * dst        = nullptr;
++    const char * repack_src = (const char *) src0->data;
++    bool         inplace    = false;
++    if (sm60_lut_inplace()) {
++        void * stage = sm60_lut_stage(nbytes_out);
++        if (stage != nullptr) {
++            CUDA_CHECK(cudaMemcpyAsync(stage, src0->data, nbytes_out, cudaMemcpyDeviceToDevice, stream));
++            repack_src = (const char *) stage;
++            dst        = (char *) src0->data;
++            inplace    = true;
++        }
++    }
++    if (dst == nullptr) {
++        void * blob = nullptr;
++        if (cudaMalloc(&blob, nbytes_out) != cudaSuccess) {
++            cudaGetLastError();
++            fprintf(stderr, "[sm60-lut] cudaMalloc(%zu) failed, falling back to the stock kernel\n", nbytes_out);
++            cudaFree(work);
++            g_lut_cache[key] = slot;
++            return nullptr;
++        }
++        dst = (char *) blob;
++    }
++
++    sm60_lut_repack_launch_moe(kind, repack_src, dst, nrows, nb, ne02, eb, stream);
++    if (cudaGetLastError() != cudaSuccess) {
++        cudaGetLastError();
++        fprintf(stderr, "[sm60-lut] MoE repack kernel failed for %s, falling back\n", src0->name);
++        if (inplace) {
++            CUDA_CHECK(cudaMemcpyAsync(src0->data, repack_src, nbytes_out, cudaMemcpyDeviceToDevice, stream));
++            CUDA_CHECK(cudaStreamSynchronize(stream));
++        } else {
++            cudaFree(dst);
++        }
++        cudaFree(work);
++        return nullptr;
++    }
++
++    if (sm60_lut_verbose()) {
++        fprintf(stderr, "[sm60-lut] repacked MoE Q4_K %s [%d experts x %d x %d] -> %zu MB%s\n",
++                src0->name, ne02, (int) src0->ne[1], (int) src0->ne[0], nbytes_out >> 20,
++                inplace ? " (in place)" : " (second copy)");
++    }
++
++    slot.lut     = dst;
++    slot.part    = (float *) work;
++    slot.cnt     = (int *) ((char *) work + nbytes_part);
++    slot.inplace = inplace;
++    slot.chan    = nchannels;
++    g_lut_cache[key] = slot;
++    return &g_lut_cache[key];
++}
++
+ bool ggml_cuda_sm60_lut_is_inplace(const ggml_tensor * src0) {
+     const std::pair<const void *, size_t> key((const void *) src0->data, (size_t) ggml_nbytes(src0));
+     std::lock_guard<std::mutex> lock(g_lut_mutex);
+@@ -2306,7 +2751,21 @@ const void * ggml_cuda_sm60_lut_orig(const ggml_tensor * src0, cudaStream_t stre
+         return nullptr;
+     }
+ 
+-    sm60_lut_unrepack_launch(sm60_lut_kind_of(src0), (const char *) src0->data, (char *) g_lut_stage,
+-                             (int) src0->ne[1], (int) (src0->ne[0] / QK_K), stream);
++    const sm60_lut_kind kind  = sm60_lut_kind_of(src0);
++    const int           nrows = (int) src0->ne[1];
++    const int           nb    = (int) (src0->ne[0] / QK_K);
++
++    if (src0->ne[2] > 1 && src0->ne[3] == 1) {
++        // MoE weight: every expert slice was repacked in place at its own stride, so
++        // rebuild them all - a caller that reaches here reads the tensor as a whole.
++        const size_t eb = (size_t) src0->nb[2];
++        for (int64_t c = 0; c < src0->ne[2]; ++c) {
++            sm60_lut_unrepack_launch(kind, (const char *) src0->data + c*eb,
++                                     (char *) g_lut_stage + c*eb, nrows, nb, stream);
++        }
++    } else {
++        sm60_lut_unrepack_launch(kind, (const char *) src0->data, (char *) g_lut_stage,
++                                 nrows, nb, stream);
++    }
+     return g_lut_stage;
+ }
+diff --git a/ggml/src/ggml-cuda/q5k-lut.cuh b/ggml/src/ggml-cuda/q5k-lut.cuh
+index ddab68f..0389be7 100644
+--- a/ggml/src/ggml-cuda/q5k-lut.cuh
++++ b/ggml/src/ggml-cuda/q5k-lut.cuh
+@@ -45,6 +45,17 @@ bool ggml_cuda_q4k_lut_mul_mat_vec(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
+     float * dst, int64_t ne00, int64_t ne01, cudaStream_t stream);
+ 
++// Q4_K MUL_MAT_ID (MoE): the same repack and matvec applied to every expert slice of a
++// contiguous [ne00, ne01, ne02] weight, one destination column per expert slot. Only
++// ncols_dst == 1 (one token) is served; the caller must also reject the fused paths.
++// Returns false, having launched nothing, when the repack cannot be made.
++bool ggml_cuda_q4k_lut_mul_mat_id(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const char * src1_q8_1,
++    const int32_t * ids, float * dst,
++    int64_t ne00, int64_t ne01, int nchannels_dst,
++    int64_t stride_channel_dst, int64_t stride_channel_y, int nchannels_y,
++    cudaStream_t stream);
++
+ // Q3_K: three planes (the high bit-plane is stored complemented so the "-4" of
+ // the format is a third table lookup). 110 B / 256 weights, no min term.
+ bool ggml_cuda_q3k_lut_mul_mat_vec(
+-- 
+2.43.0
+

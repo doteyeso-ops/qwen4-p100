@@ -1,0 +1,23 @@
+arm,config,prefill_tok_s,decode_tok_s,vram_gib,note
+baseline,ncmoe=12 ub=1024 ctx=32768,492.6,34.50,15.5,llama-bench pp2048/tg64 r=3
+served,ncmoe=12 ub=1024 ctx=32768,49.6,33.02,15.6,96-token prompt via API (short-prompt overhead)
+ubatch,ncmoe=12 ub=256,12.7,6.2,,39x prefill loss vs 1024
+ubatch,ncmoe=12 ub=512,351.0,34.21,,
+flash-attn,ncmoe=12 ub=1024 fa=off,492.6,34.50,,
+flash-attn,ncmoe=12 ub=1024 fa=on,14.15,6.19,,35x prefill / 5.6x decode penalty
+mtp,ncmoe=14 ub=1024 no-mtp,193.5,31.90,,control for the MTP arm
+mtp,ncmoe=14 ub=1024 mtp-nmax2,222.4,18.00,,56% draft acceptance = -44% decode
+moe-lut,ncmoe=14 ub=1024 LUT_MOE=off,,29.51,,
+moe-lut,ncmoe=14 ub=1024 LUT_MOE=on,,32.94,,+11.6% same tokens out
+fit-sweep,ncmoe=8,,263,32.5,,
+fit-sweep,ncmoe=10,,243,31.9,,
+fit-sweep,ncmoe=14,,221,28.6,,
+fit-sweep,ncmoe=16,,,4.24,,mmap thrash
+context,5.7k prompt warm,423.0,23.55,,
+context,5.7k prompt repeat,334.9,32.55,,
+context,23.9k prompt,,62.3,30.76,,383 s TTFT
+cold-start,5.7k prompt thrashed cache,23.3,,,244 s TTFT
+cold-start,5.7k prompt after warm-up unit,333.7,17.88,,17.0 s TTFT
+load-mode,--load-mode none 5.7k prompt,23.2,6.48,,worse than mmap on a 31 GB host
+slots,leftover 23.9k ctx -> next task,19.7,,,prefill for an unrelated prompt
+slots,slot erased -> next task,259.4,,,13x

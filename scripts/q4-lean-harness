@@ -1,0 +1,27 @@
+#!/bin/bash
+# q4 — task the P100 Qwen4 model with real work.
+#   q4                          interactive, in the current directory
+#   q4 --in /path/to/repo       interactive, in that directory
+#   q4 -z "do the thing"        one-shot
+# The prompt stays ~4k tokens (lean profile: no skills, file+terminal tools only).
+set -u
+DIR="$PWD"
+if [ "${1:-}" = "--in" ]; then DIR="${2:-$PWD}"; shift 2 || true; fi
+TOOLS="${Q4_TOOLSETS:-file,terminal}"
+# Reset the server slot: a leftover long context cannot be rewound cheaply on this
+# hybrid-linear-attention arch, and an unrelated prompt then re-prefills at ~20 tok/s.
+# The LAN call returns 000 when the model is still loading, so retry, then fall back
+# to erasing locally over ssh. A silent failure here costs the whole first turn.
+SLOT="${Q4_SLOT_URL:-http://user-A320MH.local:8110/slots/0?action=erase}"
+ok=0
+for _ in 1 2 3; do
+  code=$(curl -s -m 8 -o /dev/null -w '%{http_code}' -X POST "$SLOT" 2>/dev/null || echo 000)
+  [ "$code" = "200" ] && { ok=1; break; }
+  sleep 3
+done
+if [ "$ok" = "0" ]; then
+  ssh -o BatchMode=yes -o ConnectTimeout=8 p100 \
+      'curl -s -m 8 -o /dev/null -w "%{http_code}" -X POST http://127.0.0.1:8110/slots/0?action=erase' \
+      2>/dev/null | grep -q 200 || echo "q4: warning - slot erase failed; first turn may be slow" >&2
+fi
+exec hermes -p qwen4 --in "$DIR" --toolsets "$TOOLS" "$@"
