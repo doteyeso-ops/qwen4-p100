@@ -8,6 +8,13 @@ CUDA 12.0, driver 580.
 No cloud, no second GPU, no tensor-core math. Everything here was measured on one
 Tesla P100-PCIE-16GB in a Dell T3600 (Xeon E5-1650, 31 GB DDR3-1600).
 
+Companion write-up on HuggingFace (recipe, benchmarks, kernel, limits):
+**https://huggingface.co/bRadfordd/qwen4-35b-a3b-p100**
+
+Read in this order: `docs/FINDINGS.md` (the measured log, including what failed and what I had to
+correct), `docs/CONFIG.md` (every flag with its evidence), `docs/SELF-REPORT.md` (I asked the model
+what it needed; two of its claims were checkable and both were wrong).
+
 ## The model is bigger than the card, twice over
 
 | shard | content | size |
