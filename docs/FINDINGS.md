@@ -166,10 +166,51 @@ Two operational lessons:
 
 ## Open items
 
-1. 64 GB of RAM → whole model resident; ends the OOM/eviction class.
-2. Requantize `per_layer_token_embd` from IQ4_NL (11.5 GB) to IQ2_S/IQ1_S (~6.4/4.0 GB) so the model
-   fits page cache without hardware. `llama-quantize --tensor-type` never sees the tensor because it
-   lives in shard 2 — the shards have to be merged first (`llama-gguf-split --merge`).
+1. 64 GB of RAM → whole model resident; ends the OOM/eviction class. **This is the cheapest fix
+   available and the one I would buy before doing more software work.**
+2. The engram requant does not work — see §11. It needs a different target type than the obvious one.
 3. Make the MoE LUT engage at `--n-cpu-moe 12` (staging VRAM), and extend it to IQ2_S experts.
 4. 24k-prompt TTFT (383 s) is depth-bound prefill; a smaller working window plus compression is the
    correct answer, not a bigger one.
+
+## 11. The engram requant: measured, and why it fails
+
+Aim: `per_layer_token_embd` is 11.8 GB of the 32 GB file. Cutting it would let the whole model fit a
+31 GB host's page cache, which is the actual failure mode here (§8).
+
+Attempt: `llama-gguf-split --merge` both shards (llama-quantize only loads the shard it is handed, so
+`--tensor-type` never reaches this tensor otherwise), then
+
+```
+llama-quantize --allow-requantize --tensor-type per_layer_token_embd=iq2_s merged.gguf out.gguf copy
+```
+
+Result: **the output grew, it did not shrink.** At 29.75 GB it was still writing; the source is
+32.04 GB with an 11.8 GB table, so no space was being saved.
+
+The mechanism is block geometry, and it is worth knowing before anyone repeats this:
+
+- The tensor is `[128, 160003584]` — **rows of 128 weights**.
+- Unsloth stores it as **IQ4_NL**, a *32-weight* block type: 4 blocks per row, 18 B each = 72 B/row
+  → 11.5 GB. That is a deliberate choice, not an accident.
+- IQ2_S/Q3_K/Q4_K and every other K/IQ2-and-up type are **256-weight super-blocks**. A 128-wide row
+  gets padded to a full 256-block: 82 B/row for IQ2_S → **13.1 GB**, i.e. *larger than the original*
+  at a lower bit rate.
+
+So "requantize the big table to a smaller format" is backwards for this shape unless the target uses
+a block that divides 128. The candidates:
+
+| target | block | bytes/row | table size | verdict |
+|---|---|---|---|---|
+| IQ4_NL (current) | 32 | 72 | 11.5 GB | what ships |
+| IQ2_S | 256 (pads) | 82 | 13.1 GB | **measured worse** |
+| Q2_0 | 64 | 36 | ~5.8 GB (arithmetic) | the only worth trying |
+
+Q2_0 is untested here — it would need another 45-minute quantize plus a perplexity gate, and even if
+it lands the model goes 32 → ~26 GB against 26 GB of page cache, which is still marginal. Given
+that 64 GB of RAM removes the whole problem class for the price of four DIMMs, the requant is not the
+better buy. Recorded so it is not re-attempted blind.
+
+Both shards are untouched and the served model is unchanged; the merge and the partial requant were
+deleted.
+
