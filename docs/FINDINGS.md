@@ -191,7 +191,7 @@ Two operational lessons:
 4. 24k-prompt TTFT (383 s) is depth-bound prefill; a smaller working window plus compression is the
    correct answer, not a bigger one.
 
-## 11. The engram requant: measured, and why it fails
+## 11. The engram requant: IQ2_S is refused outright, Q2_0 is the one viable target
 
 Aim: `per_layer_token_embd` is 11.8 GB of the 32 GB file. Cutting it would let the whole model fit a
 31 GB host's page cache, which is the actual failure mode here (§8).
@@ -203,32 +203,43 @@ Attempt: `llama-gguf-split --merge` both shards (llama-quantize only loads the s
 llama-quantize --allow-requantize --tensor-type per_layer_token_embd=iq2_s merged.gguf out.gguf copy
 ```
 
-Result: **the output grew, it did not shrink.** At 29.75 GB it was still writing; the source is
-32.04 GB with an 11.8 GB table, so no space was being saved.
+Result: **nothing was quantized at all.** I killed the run at 29.75 GB while it was still copying; it
+was on a 32.04 GB trajectory — a byte-for-byte copy of its own input.
 
-The mechanism is block geometry, and it is worth knowing before anyone repeats this:
+The reason is the trailing `copy` argument. In `tools/quantize/quantize.cpp` the `copy` ftype sets
+`params.only_copy = true`, and `tensor_allows_quantization()` then opens with:
 
-- The tensor is `[128, 160003584]` — **rows of 128 weights**.
-- Unsloth stores it as **IQ4_NL**, a *32-weight* block type: 4 blocks per row, 18 B each = 72 B/row
-  → 11.5 GB. That is a deliberate choice, not an accident.
-- IQ2_S/Q3_K/Q4_K and every other K/IQ2-and-up type are **256-weight super-blocks**. A 128-wide row
-  gets padded to a full 256-block: 82 B/row for IQ2_S → **13.1 GB**, i.e. *larger than the original*
-  at a lower bit rate.
+```c
+if (params->only_copy) return false;   // src/llama-quant.cpp:304
+```
 
-So "requantize the big table to a smaller format" is backwards for this shape unless the target uses
-a block that divides 128. The candidates:
+Every tensor is declined, so `--tensor-type` is parsed, matched, and never applied. `copy` is for
+re-splitting and metadata edits; it is not a "keep everything else, change one tensor" mode.
 
-| target | block | bytes/row | table size | verdict |
+**Retracted, twice.** The first version of this section claimed IQ2_S *pads* a 128-wide row to 13.1 GB.
+That is false: `ggml_row_size()` asserts `ne % blck_size == 0` and computes an exact size — it cannot
+pad. The second version blamed `tensor_type_fallback()` demoting IQ2_S to IQ4_NL. That path does
+exist and would fire, but it was never reached, because nothing was being quantized in the first
+place. Both claims came from reading outcomes instead of the code; the code says `only_copy`.
+
+What is actually true about the shape, and it still constrains us:
+
+| target | block | divides 128? | bytes/row | table size |
 |---|---|---|---|---|
-| IQ4_NL (current) | 32 | 72 | 11.5 GB | what ships |
-| IQ2_S | 256 (pads) | 82 | 13.1 GB | **measured worse** |
-| Q2_0 | 64 | 36 | ~5.8 GB (arithmetic) | the only worth trying |
+| IQ4_NL (current) | 32 | yes | 72 | 11.5 GB |
+| IQ2_S | 256 | **no** | — | incompatible; would fall back |
+| Q2_0 | 64 | **yes** | 36 | **~5.76 GB** |
 
-Q2_0 is untested here — it would need another 45-minute quantize plus a perplexity gate, and even if
-it lands the model goes 32 → ~26 GB against 26 GB of page cache, which is still marginal. Given
-that 64 GB of RAM removes the whole problem class for the price of four DIMMs, the requant is not the
-better buy. Recorded so it is not re-attempted blind.
+Q2_0 is the only sub-4.5-bit type whose 64-weight block divides 128, so it converts exactly: 18 B per
+64 weights → 36 B/row → ~5.76 GB, saving **~5.7 GB** and taking the model to about 26.3 GB.
+`ggml/src/ggml-cuda/getrows.cu:323` handles `GGML_TYPE_Q2_0`, so the lookup path exists on both CPU
+and GPU — which is the failure mode that would otherwise make this pointless.
 
-Both shards are untouched and the served model is unchanged; the merge and the partial requant were
-deleted.
+The correct invocation cannot use `copy`. It needs a real ftype with the per-tensor override on top
+(`--tensor-type per_layer_token_embd=q2_0 IQ4_XS`), which means the transformer tensors are also
+re-evaluated at IQ4_XS. Tensors already at IQ4_XS are byte-copied (the writer skips when
+`cur_type == new_type`), so most of the file is untouched; anything the UD recipe had promoted
+differently is re-quantized, and that is part of what the perplexity gate measures.
+
+Both shards remain untouched and the served model is unchanged.
 
