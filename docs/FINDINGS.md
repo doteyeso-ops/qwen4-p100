@@ -340,6 +340,62 @@ Identical to 0.1% across two runs is what cache-resident looks like; the oscilla
 thrashing looks like. 26.28 GB fits 31 GB with room, 32.04 GB does not — and once it fits, the
 spread disappears rather than improving on average.
 
-Service: `qwen4-ple-q2_0.gguf`, `-c 32768`, `--n-cpu-moe 12`, PLE on CPU, LUT off, 15,615 MiB,
+Service: `qwen4-ple-q2_0.gguf`, `-c 32768`, `--n-cpu-moe 12`, PLE on CPU, LUT keyword off, 15,615 MiB,
 health 200. The baseline unit is backed up at `/etc/systemd/system/p100-qwen4.service.bak-baseline`.
+
+## 14. Why it plateaus at ~34 tok/s, and the one lever left
+
+Three config axes measured on the small model, all flat:
+
+| axis | values tested | decode |
+|---|---|---|
+| `--n-cpu-moe` | 10, 11, 12, 14 | 33.3–35.0 (noise) |
+| KV cache | `f16`, `q8_0` | 33.3–35.0 (noise) |
+| MoE LUT | on, off (paired, alternating) | 34.38 vs 34.56 mean |
+
+**Flatness across the CPU/GPU split is the finding.** Moving four layers of experts between DDR3 and
+the card changes nothing, and quantizing the KV cache buys 366 MiB (15,539 → 15,173 MiB) without a
+token of speed. Placement is not the bottleneck, and neither is KV traffic.
+
+**Speculation is structurally dead here, with a number.** MTP measured 31.9 → 18.0 tok/s (−44%) at
+56% acceptance, because the verify batch re-runs the Gated DeltaNet state update through the slow
+batch path. A separate draft model, prompt-lookup, or n-gram speculation all pay that same verify
+cost on this architecture — the draft is cheap, the verify is not. Do not spend another hour there
+without first showing the verify batch got cheaper.
+
+**The lever that is left is kernel coverage.** The sm_60 MoE LUT engages only when:
+
+```c
+ids != nullptr && src0->type == GGML_TYPE_Q4_K && src0->ne[0] % QK_K == 0
+  && src0->ne[1] >= 1024 && ggml_is_contiguous(src0) && ... cc == PASCAL
+```
+
+The expert tensors in this model, by count over 41 layers:
+
+| tensor | shape | type | LUT? |
+|---|---|---|---|
+| `ffn_down_exps` | [512, 2048, 256] | **Q4_K** | **yes** — ne[1]=2048, type matches |
+| `ffn_gate_exps` | [2048, 512, 256] | **IQ4_XS** | no — wrong type *and* ne[1]=512 < 1024 |
+| `ffn_up_exps` | [2048, 512, 256] | **IQ4_XS** | no — same two reasons |
+
+So the kernel covers **one of the three expert tensors** — the one unsloth happened to leave at Q4_K.
+Two thirds of the expert bytes, 80 layers' worth, still go through the stock IQ4_XS path. Extending
+the LUT to IQ4_XS at the `[2048, 512]` shape is the remaining work with a measured precedent (the
++11.6% at ncmoe 14 came from covering no more than this third).
+
+**What 64 GB of RAM does and does not buy.** It makes the 26.28 GB model resident with `--mlock`
+instead of dependent on page-cache luck, so the 12.6 s TTFT stops being conditional and `--load-mode
+none` stops being a disaster. It does **not** raise tok/s: the layer sweep is flat across CPU/GPU
+placement, so moving more weights into host RAM cannot help decode.
+
+## 15. ChunkSpec: checked, not applicable
+
+`chunkspec-asset` was an API-side cost experiment — 249 frozen held-out requests, $0.0239 total — and
+it falsified its own thesis (19.7% *more* expensive per completed workflow than native tool calls on
+the strong model; a win only on the weak model, 7/8 vs 6/8). It never touched a decode loop, a
+kernel, or a quantizer, so there is nothing in it to transfer to this problem.
+
+What does transfer is its method: a same-session null control, because their cross-session drift was
+21.7% — larger than any effect they were chasing. That is exactly the discipline that caught the
+36.2 tok/s mirage in §13. Keep the null control, drop the asset.
 
