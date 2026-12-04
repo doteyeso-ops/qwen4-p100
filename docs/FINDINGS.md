@@ -426,25 +426,32 @@ its own context setup and never ran).
 it paid the cold cache: LUT on 34.0 tok/s steady vs off 31.4–33.2. **~+2.4%**, in the conservative
 direction.
 
-**At production context it does not run at all.** With `-c 32768`:
+**At production context it runs, and it is worth about 2%.** Two corrections happened here.
 
-| ncmoe | VRAM | headroom | repacked | falling back | decode |
-|---|---|---|---|---|---|
-| 13 | 15,555 MiB | 829 MiB | **0** | 0 | 33.27 / 33.08 / 33.41 |
-| 12 | 15,987 MiB | 397 MiB | **0** | 0 | 33.90 / 34.22 / 34.03 |
+First: I reported zero repacks at `-c 32768` and concluded the LUT was dead at production context.
+That was wrong — the repack messages are gated behind `GGML_CUDA_SM60_LUT_VERBOSE=1`, and with it on
+the same config reports **repacked=195**. Silence was a logging gap, not a code path.
 
-Zero repacks, zero fallbacks — the path is never entered, and `ncmoe 12` still beats `13` by ~2%, so
-there is nothing to recover by moving another layer off the card. An earlier service log shows the
-mechanism at the moment it *was* attempted:
+Second: with the arms actually separated at 32k, the effect is small and consistent rather than large:
 
-```
-[sm60-lut] cudaMalloc(417177600) failed, falling back to the stock kernel
-```
+| arm (v3, `-c 32768`, ncmoe 12) | steady samples | median |
+|---|---|---|
+| LUT on | 33.81 / 34.22 / 34.04 | 34.04 |
+| LUT off (`GGML_CUDA_NO_SM60_LUT_Q4K_MOE=1`) | 33.22 / 33.49 / 33.60 | 33.49 |
+| KV `q8_0`, LUT on | 33.61 / 33.72 / 33.42 | 33.61 |
+| KV `f16`, LUT on | 33.81 / 34.22 / 34.04 | 34.04 |
 
-**398 MB of staging**, demanded at first dispatch, against a KV cache that has already taken the rest
-of the card at 32k. The kernel's +2.4% is therefore gated on free VRAM that the production context
-consumes by design. The fix is to repack **before** the KV cache is allocated (or stream the staging
-in slices), not to tune `--n-cpu-moe`.
+So: **+1.6% at production context, +2.4% at 8k** — one direction, same sign, both inside or at the
+edge of this box's ±2% sampling spread. The honest number for the whole kernel is **~2%**, not the
++11.6% claimed in §9. That earlier figure came from a cross-session comparison, and this box's
+session-to-session drift is larger than the effect (the same lesson ChunkSpec paid $0.02 to learn).
+
+Every sample in every arm also starts at 6–18 tok/s and climbs to 34. That ramp is the disk, below.
+
+**The 398 MB staging allocation is still real**, and still the thing to fix: it is requested at first
+dispatch, after the KV cache has taken the card, and at ncmoe 12 that leaves 397 MiB. It succeeds
+today only because the largest single expert tensor happens to fit; a larger context or a bigger
+model would lose the LUT entirely. Repacking before KV allocation removes the dependency.
 
 ## 17. The actual bottleneck on this box is the disk
 
