@@ -298,3 +298,48 @@ changed".** `UD-IQ4_XS` keeps attention and SSM at q8_0, the PLE projections at 
 q5_K and `output` at q6_K; a plain ftype rewrites all of them. Diff the tensor types first
 (`--dry-run` prints them), and pin everything you are not deliberately changing.
 
+## 13. Serving the small model: what actually holds up
+
+Three config questions settled by measurement, and one number I had to retract.
+
+**`--n-cpu-moe` is now VRAM-bound, not speed-bound.** On the 26.28 GB model at 32k context:
+
+| `--n-cpu-moe` | VRAM | headroom | `tg64` |
+|---|---|---|---|
+| 10 | 16,213 MiB | **171 MiB** | 32.7–36.2 |
+| 11 | 15,955 MiB | 429 MiB | — |
+| 12 | 15,539–15,615 MiB | **769–845 MiB** | 34.3–34.6 |
+
+The 36.15 tok/s I first measured at `ncmoe 10` **does not survive repetition**: the same config on the
+same binary produced 32.69 two runs later. A 10% spread on an unchanged config is cache state, not
+speed. And `ncmoe 10` leaves 171 MiB of VRAM, which is not a config to ship for a 5% mirage. The
+service runs `ncmoe 12`: 34.5 tok/s, 769 MiB free.
+
+**The MoE LUT does not engage here and it does not matter.** Paired A/B at `ncmoe 12`, alternating:
+
+| | run 1 | run 2 | mean |
+|---|---|---|---|
+| `GGML_CUDA_NO_SM60_LUT_Q4K=1` (off) | 34.27 | 34.48 | 34.38 |
+| LUT enabled | 34.59 | 34.53 | **34.56** |
+
++0.5%, inside run-to-run noise. The +11.6% from §9 needs `ncmoe 14`'s staging VRAM. The unit keeps
+`GGML_CUDA_NO_SM60_LUT_Q4K=1` because the kernel buys nothing at the shipping config, not because it
+misbehaves.
+
+**The RAM claim, tested by removing the variable.** The 5.7k-prompt prefill on this box swings
+21 → 71 → 345 → 450 tok/s depending on what else has read the disk. That is not the model, it is
+26 GB of weights competing with a second copy for a 29 GB cache. Move the baseline shards out of the
+directory, leaving the small model as the only file a reader can touch, and:
+
+| | baseline 32.04 GB | small 26.28 GB |
+|---|---|---|
+| 5.7k prefill, isolated | 423 tok/s (warm), 23 tok/s (cold) | **449.9 / 449.9** |
+| 5.7k TTFT, isolated | 17 s warm, 246.9 s cold | **12.6 s / 12.6 s** |
+
+Identical to 0.1% across two runs is what cache-resident looks like; the oscillating numbers are what
+thrashing looks like. 26.28 GB fits 31 GB with room, 32.04 GB does not — and once it fits, the
+spread disappears rather than improving on average.
+
+Service: `qwen4-ple-q2_0.gguf`, `-c 32768`, `--n-cpu-moe 12`, PLE on CPU, LUT off, 15,615 MiB,
+health 200. The baseline unit is backed up at `/etc/systemd/system/p100-qwen4.service.bak-baseline`.
+
