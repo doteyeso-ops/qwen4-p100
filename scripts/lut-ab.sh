@@ -14,8 +14,17 @@ vram() { nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | tr -
 drain() { for i in $(seq 1 40); do v=$(vram); [ "$v" -lt 250 ] && return 0; sleep 2; done; }
 
 drain
-for LUT in on off; do
-  if [ "$LUT" = "off" ]; then ENV="GGML_CUDA_NO_SM60_LUT_Q4K_MOE=1"; else ENV=""; fi
+# Both gates, because they are separate switches one letter apart:
+#   GGML_CUDA_NO_SM60_LUT_Q4K      -> dense MUL_MAT   (mmvq.cu:1737)
+#   GGML_CUDA_NO_SM60_LUT_Q4K_MOE  -> MoE  MUL_MAT_ID (mmvq.cu:1474)
+# Testing only the _MOE arm is how the dense kernel's 5.9x regression survived a rebuild (FINDINGS §18).
+for LUT in on moe-off dense-off both-off; do
+  case "$LUT" in
+    on)        ENV="" ;;
+    moe-off)   ENV="GGML_CUDA_NO_SM60_LUT_Q4K_MOE=1" ;;
+    dense-off) ENV="GGML_CUDA_NO_SM60_LUT_Q4K=1" ;;
+    both-off)  ENV="GGML_CUDA_NO_SM60_LUT_Q4K=1 GGML_CUDA_NO_SM60_LUT_Q4K_MOE=1" ;;
+  esac
   LOG=/tmp/ab-$LUT.log
   env $ENV $BIN -m "$M" --alias qwen4 --host 127.0.0.1 --port $PORT \
     -c 8192 -b 2048 -ub 1024 -np 1 -ngl 99 --n-cpu-moe "$N" \
