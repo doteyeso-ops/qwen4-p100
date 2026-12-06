@@ -48,7 +48,7 @@ repeats ≥ 2. Reproduce with `scripts/bench.sh`.
 | change | effect |
 |---|---|
 | `-ub 1024` (vs 256) | prefill 12.7 → **493** tok/s at 2k; decode flat |
-| MoE LUT kernel (this repo) | **+11.6%** decode at `--n-cpu-moe 14` (29.5 → 32.9) |
+| MoE LUT kernel (this repo) | **+1.6%** decode at 32k context with `GGML_CUDA_NO_SM60_LUT_Q4K_MOE` off (published as +11.6%; retracted — §16) |
 | slot erase between unrelated tasks | 19.7 → **259** tok/s prefill on the next task |
 | engram table on host RAM | fits 11.5 GB on a 16 GB card for ~0 per-token cost |
 
@@ -61,6 +61,7 @@ repeats ≥ 2. Reproduce with `scripts/bench.sh`.
 | n-gram / prompt-lookup speculation | not retried here; measured negative on this card before |
 | `--load-mode none` | TTFT 17 s → **245 s** (31 GB model on 31 GB RAM) |
 | `-t 10` vs default | 32.2 vs **33.4** tok/s — no gain, reverted |
+| **dense Q4_K LUT** on the current build | decode 33.15 → **5.65** tok/s = **5.9× slower**, prefill 138.5 → 7.25. `GGML_CUDA_NO_SM60_LUT_Q4K=1` is **mandatory** — §18 |
 
 ## The kernel
 

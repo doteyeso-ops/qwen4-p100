@@ -323,8 +323,12 @@ service runs `ncmoe 12`: 34.5 tok/s, 769 MiB free.
 | LUT enabled | 34.59 | 34.53 | **34.56** |
 
 +0.5%, inside run-to-run noise. The +11.6% from §9 needs `ncmoe 14`'s staging VRAM. The unit keeps
-`GGML_CUDA_NO_SM60_LUT_Q4K=1` because the kernel buys nothing at the shipping config, not because it
-misbehaves.
+`GGML_CUDA_NO_SM60_LUT_Q4K=1` because the kernel bought nothing at the shipping config on the binary
+this was measured on.
+
+**That result no longer holds on the current build.** Re-measured after the rebuild, the same switch
+is worth 5.9× in the other direction — see §18. The env var is now mandatory, not an optimisation
+choice.
 
 **The RAM claim, tested by removing the variable.** The 5.7k-prompt prefill on this box swings
 21 → 71 → 345 → 450 tok/s depending on what else has read the disk. That is not the model, it is
@@ -501,3 +505,76 @@ resident instead of faulting it in:
 machine has 64 GB it becomes the correct default, because it removes the dependency on page-cache
 luck entirely. Note this *reverses* §8's finding — `--load-mode none` was catastrophic on the 32 GB
 original because it cannot fit in 31 GB. At 26.28 GB it fits.
+
+## 18. The dense Q4_K LUT is 5.9× SLOWER on the current build — the kill switch is mandatory
+
+Found while chasing an unrelated slowdown (a freshly-served abliterated model ran at ~15 tok/s when
+it should do 34). The card benchmarks at 100% of its recorded FLOPS, the CPU is healthy, the RAM is
+quad-channel and ECC-clean, and both disks are idle during decode — so the loss was software.
+
+Paired A/B, `llama-bench -p 128 -n 64`, `--n-cpu-moe 12`, `-ot per_layer_token_embd=CPU`, one
+variable: the presence of `GGML_CUDA_NO_SM60_LUT_Q4K` in the environment.
+
+**Censored model (`qwen4-ple-q2_0.gguf`, 26.28 GB):**
+
+| dense LUT | pp128 | tg64 |
+|---|---|---|
+| **on** (no env var) | 7.25 | **5.65** |
+| **off** (`=1`) | 138.51 | **33.15** |
+
+**5.9× decode, 19× prefill.**
+
+**Abliterated model (`abl-26g.gguf`, same recipe):**
+
+| dense LUT | pp128 | tg64 |
+|---|---|---|
+| **on** | 11.13 | **6.41** |
+| **off** | 147.82 | **34.52** |
+
+**5.4× decode, 13× prefill.** Two different weight sets, same penalty, so this is the kernel and not
+the model.
+
+Note `34.52` against the 34.50 baseline recorded in §13 — the baseline reproduces exactly once the
+kernel is off. That is the cleanest confirmation available that the switch is the whole difference.
+
+### Why this went unnoticed for so long
+
+Two things, both my fault:
+
+1. **Two different switches, one letter apart.** `mmvq.cu:1737` gates the dense `MUL_MAT` path on
+   `GGML_CUDA_NO_SM60_LUT_Q4K`; `mmvq.cu:1474` gates the MoE `MUL_MAT_ID` path on
+   `GGML_CUDA_NO_SM60_LUT_Q4K_MOE`. The repo's own A/B scripts (`scripts/lut-ab.sh`,
+   `scripts/bench.sh`) test the **_MOE** variable. §16's +1.6% is a MoE measurement and is not
+   contradicted by any of this. The dense kernel was never A/B'd after the rebuild.
+2. **The service files already disable it.** Both units carry
+   `Environment=GGML_CUDA_NO_SM60_LUT_Q4K=1`, so the daily driver was accidentally correct and the
+   regression was invisible from the serving side. Verified in the live process environment
+   (`/proc/<pid>/environ`), not just in the unit file.
+
+### When it changed
+
+§14 measured this exact variable as neutral: 34.38 off vs 34.56 on (+0.5%). Both measurements are
+correct — they ran on different binaries. The only kernel commit in between is `f55e0a9`, which
+widened the sm_60 LUT gate from `ne[1] >= 1024` to `ne[1] >= 256`. On the pre-extension binary the
+dense kernel was neutral; on the current one it is 5.9× worse, consistent with it now firing on
+shapes where the LUT is slower than the plain path.
+
+**That attribution is likely, not proven.** Proving it needs a rebuild with the gate reverted to
+`>= 1024` and the same paired A/B. Until then the safe reading is: the gate extension is the only
+candidate, and the cost is real regardless of cause.
+
+### What this means for anyone using this repo
+
+The kill switch is not optional. Serving without it gets ~6 tok/s instead of ~34:
+
+```bash
+export GGML_CUDA_NO_SM60_LUT_Q4K=1
+```
+
+Faster than a rebuild, and it leaves the MoE LUT (the one §16 measured) free to be tested separately.
+
+Open question, and the highest-value one left: **is the extended gate worth fixing rather than
+avoiding?** The kernel was built to exploit sm_60's lack of DP4A. If it can be made selective —
+engage only where it beats the fallback — the +1.6% might come back without the 5.9×. Right now the
+honest summary is that the extension made the dense path much worse and nobody noticed, which is
+exactly the failure mode this document exists to catch.

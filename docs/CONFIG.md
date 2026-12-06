@@ -3,6 +3,7 @@
 The served command:
 
 ```bash
+export GGML_CUDA_NO_SM60_LUT_Q4K=1     # MANDATORY — without it decode is 5.9x slower (§18)
 llama-server \
   -m Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
   --alias qwen4 --host 0.0.0.0 --port 8110 \
@@ -15,6 +16,7 @@ llama-server \
 
 | flag | why | evidence |
 |---|---|---|
+| `GGML_CUDA_NO_SM60_LUT_Q4K=1` | disables the **dense** Q4_K LUT; with it enabled the current build runs 5.9× slower | 33.15 vs 5.65 tok/s, censored and abliterated alike — §18 |
 | `-ot per_layer_token_embd=CPU` | the 20 B n-gram table is one 11.5 GB tensor read by sparse lookup; host RAM is free per token | 11.5 GB off a 16 GB card for ~0 tok/s |
 | `--n-cpu-moe 12` | 12 of 40 layers' experts on CPU still fits 32k ctx; 8 does not fill the card, 16 thrashes | sweep: 8→32.5, 12→34.35, 14→28.6, 16→4.24 tok/s |
 | `-ub 1024` | ubatch is the prefill knob on this arch; 256 collapses it | 12.7 / 351 / 493 tok/s at 256 / 512 / 1024 |
