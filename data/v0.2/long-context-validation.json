@@ -1,0 +1,34 @@
+{
+  "started": "2026-12-26T23:56:17-06:00",
+  "wall_s": 307.43,
+  "target_approx_tokens": 87300,
+  "timings": {
+    "cache_n": 0,
+    "prompt_n": 75336,
+    "prompt_ms": 304479.73,
+    "prompt_per_token_ms": 4.0416232611235,
+    "prompt_per_second": 247.42533764070274,
+    "predicted_n": 66,
+    "predicted_ms": 2734.596,
+    "predicted_per_token_ms": 42.07070769230769,
+    "predicted_per_second": 23.76950745192343,
+    "draft_n": 33,
+    "draft_n_accepted": 33
+  },
+  "usage": {
+    "completion_tokens": 66,
+    "prompt_tokens": 75336,
+    "total_tokens": 75402,
+    "prompt_tokens_details": {
+      "cached_tokens": 0
+    }
+  },
+  "answer": "**RECORD-A:** The north vault tag is **ALDER-314-RIVER**.\n\n**RECORD-B:** The central vault tag is **COBALT-7429-ORCHID**.\n\n**RECORD-C:** The south vault tag is **EMBER-58-FALCON**.",
+  "exact_tag_checks": {
+    "A": true,
+    "B": true,
+    "C": true
+  },
+  "all_tags_retrieved": true,
+  "finish_reason": "stop"
+}

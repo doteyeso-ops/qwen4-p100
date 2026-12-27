@@ -1,5 +1,9 @@
 # Findings — Qwen4-35B-A3B on one Tesla P100
 
+> **Historical v0.1 log.** Measurements below used the earlier `UD-IQ4_XS` model and custom LUT
+> build. They remain useful as negative results and kernel evidence, but the current serving
+> default is the Q2_K + q8_0-KV 240K profile in [V0.2-240K.md](V0.2-240K.md).
+
 Everything below was measured on a single Tesla P100-PCIE-16GB (sm_60, CUDA 12.0, driver 580) in a
 Dell T3600: Xeon E5-1650 (6c/12t), 31 GB DDR3-1600, SATA SSD. Model: `Qwen4-35B-A3B`, unsloth
 `UD-IQ4_XS` (4.25 bpw, 29.83 GiB, 56.38 B params).

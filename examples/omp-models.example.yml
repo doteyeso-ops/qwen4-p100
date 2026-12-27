@@ -1,0 +1,12 @@
+# Copy to ~/.omp/agent/models.yml, or merge under your existing providers key.
+# Replace <p100-host> with an IP or resolvable hostname.
+providers:
+   qwen4-abl:
+      baseUrl: http://<p100-host>:8111/v1
+      api: openai-completions
+      apiKey: local
+      models:
+         - id: qwen4-35b-a3b-unc
+           name: Qwen4-35B-A3B (P100, 240K)
+           contextWindow: 245760
+           maxTokens: 65536

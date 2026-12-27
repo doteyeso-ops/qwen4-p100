@@ -1,119 +1,185 @@
-# qwen4-p100 — Qwen4-35B-A3B serving on a Tesla P100 (sm_60)
+# qwen4-p100 — Qwen4-35B-A3B on one Tesla P100 (sm_60)
 
-Measured bring-up of a 31 GB MoE model on a 2016 card: 16 GB HBM2, no tensor cores, no DP4A,
-CUDA 12.0, driver 580.
+Measured serving and agent-integration notes for a 2016 Tesla P100-PCIE-16GB:
+no tensor cores, no second GPU, one 16 GiB card, 62 GiB of host RAM.
 
-**33 tok/s decode · 493 tok/s prefill (2k prompt) · 32k context · 15.5 GiB VRAM**
+**v0.2 headline: 240K-token KV-backed context · 33.80 tok/s mean decode · 75,336-token retrieval test passed · real OMP session reached 104,850 tokens**
 
-No cloud, no second GPU, no tensor-core math. Everything here was measured on one
-Tesla P100-PCIE-16GB in a Dell T3600 (Xeon E5-1650, 31 GB DDR3-1600).
+This is a field report plus reproducible configuration, not a new model checkpoint.
+It records what ran, what it cost, what failed, and where the measurements stop.
 
-Companion write-up on HuggingFace (recipe, benchmarks, kernel, limits):
-**https://huggingface.co/bRadfordd/qwen4-35b-a3b-p100**
+## What changed in v0.2
 
-Read in this order: `docs/FINDINGS.md` (the measured log, including what failed and what I had to
-correct), `docs/CONFIG.md` (every flag with its evidence), `docs/SELF-REPORT.md` (I asked the model
-what it needed; two of its claims were checkable and both were wrong).
+v0.1 studied a different local variant: `UD-IQ4_XS` in two shards, served on port
+8110 with custom dense/MoE LUT patches. That work is preserved as
+[the v0.1 archive](docs/V0.1-README.md); its kernel findings remain part of
+this repository.
 
-## The model is bigger than the card, twice over
+v0.2 follows the later local `Qwen4-35B-A3B-Q2_K` imatrix GGUF (three shards,
+25.95 GiB including the sparse embedding table) with the Q4_0 MTP draft and an
+upstream-based `llama.cpp` build. **The v0.1 LUT patches are not used in this
+profile.** The new result is not a faster kernel: it trades decode throughput
+for a much larger usable context and enough output budget for an actual coding
+agent.
 
-| shard | content | size |
-|---|---|---|
-| shard 1 | transformer + embeddings + output head | 20.5 GB |
-| shard 2 | `per_layer_token_embd` — one 20 B-parameter n-gram table | 11.5 GB |
-
-Two things make it fit:
-
-1. **The n-gram table is sparse.** Lookups touch a handful of rows per token, so
-   `-ot per_layer_token_embd=CPU` parks 11.5 GB in host RAM for almost no per-token cost.
-2. **MoE experts are sparse too.** `--n-cpu-moe 12` keeps 12 of 40 layers' experts on the CPU;
-   each token only routes to 8 of 256 experts per layer, so most of those weights are never read.
-
-## Measured results
-
-All numbers from `llama-bench` (`-b 2048 -ub 1024`) or the HTTP API's own timings, one card,
-repeats ≥ 2. Reproduce with `scripts/bench.sh`.
-
-| metric | value | notes |
-|---|---|---|
-| decode | **33.0–33.5 tok/s** (served), **34.35–34.50** (`tg64`) | 16k ctx, `--n-cpu-moe 12` |
-| prefill | **492.6 tok/s** | 2k prompt, `-ub 1024` |
-| prefill | 423 tok/s / 334 tok/s | 5.7k prompt (warm / repeat) |
-| prefill | 62.3 tok/s | 23.9k prompt → 383 s TTFT |
-| VRAM | 15.5 GiB | 32k ctx, slots 1 |
-| clock / power | 1328/1328 MHz, 60 W of 250 W | not thermal, not power-limited |
-
-### What moved the needle
-
-| change | effect |
+| | v0.2 final profile |
 |---|---|
-| `-ub 1024` (vs 256) | prefill 12.7 → **493** tok/s at 2k; decode flat |
-| MoE LUT kernel (this repo) | **+1.6%** decode at 32k context with `GGML_CUDA_NO_SM60_LUT_Q4K_MOE` off (published as +11.6%; retracted — §16) |
-| slot erase between unrelated tasks | 19.7 → **259** tok/s prefill on the next task |
-| engram table on host RAM | fits 11.5 GB on a 16 GB card for ~0 per-token cost |
+| GPU | 1× Tesla P100-PCIE-16GB, `sm_60`, 16,384 MiB |
+| Host | Dell Precision T3600, Xeon E5-1650 6c/12t, 62 GiB usable RAM |
+| Driver / runtime | NVIDIA 580.178.04, CUDA toolkit 12.0 |
+| Server | `/home/user/llama-q4-base/build-q4/bin/llama-server`, build `b200-0f8f3d7b`, checkout `0f8f3d7b93ffb4db5b0ab5b159fe94b13d6593c9` |
+| Main model | `Qwen4-35B-A3B-Q2_K` GGUF, 25.95 GiB total, `qwen4exp`, 40 layers, 256 experts / 8 active |
+| Draft | `mtp-Qwen4-35B-A3B-Q4_0.gguf`, 1.01 GiB, one-token MTP speculation |
+| Context | **245,760 tokens (240K)** |
+| Main KV cache | **q8_0 K and V, resident on GPU** |
+| Expert placement | **19 of 40 MoE layers in host RAM**, remaining 21 layers on GPU |
+| Runtime vector | Existing refusal-control vector, scale `-0.15`, layers 10–30, unchanged |
+| API | `http://<p100-host>:8111/v1`, model alias `qwen4-35b-a3b-unc` |
+| Measured VRAM | **15,892 MiB used / 378 MiB free** after warm-up and long-context use |
+| Measured host RAM | over 47 GiB still available while serving |
 
-### What failed (matched controls, published as measured)
+The server command used for all v0.2 measurements is in
+[`examples/qwen4-240k.service.example`](examples/qwen4-240k.service.example).
 
-| idea | result |
-|---|---|
-| **flash attention on** | prefill 493 → **14.1** tok/s, decode 34.5 → **6.2** (35x / 5.6x slower) |
-| **MTP speculative decoding** | 31.9 → **18.0** tok/s (56% draft acceptance) = **−44%** |
-| n-gram / prompt-lookup speculation | not retried here; measured negative on this card before |
-| `--load-mode none` | TTFT 17 s → **245 s** (31 GB model on 31 GB RAM) |
-| `-t 10` vs default | 32.2 vs **33.4** tok/s — no gain, reverted |
-| **dense Q4_K LUT** on the current build | decode 33.15 → **5.65** tok/s = **5.9× slower**, prefill 138.5 → 7.25. `GGML_CUDA_NO_SM60_LUT_Q4K=1` is **mandatory** — §18 |
+## Measured performance
 
-## The kernel
+Warmed decode used three prompts (explanation, code, planning), three trials
+each, 192 fixed output tokens, temperature zero, no prompt-cache reuse and
+`ignore_eos`. Rates are llama.cpp's server-side token counts over its measured
+generation time.
 
-`patches/0001-ggml-cuda-moe-lut-q4k-sm60.patch` adds an expert-aware (`MUL_MAT_ID`) variant of a
-bit-plane LUT GEMV for Q4_K on compute capability 6.0, on top of a dense Q4_K/Q5_K/Q6_K LUT series.
+| Metric | Final 240K profile |
+|---|---:|
+| Decode mean | **33.80 tok/s** |
+| Decode median | 34.39 tok/s |
+| Decode range / stdev | 32.04–34.85 / 1.09 tok/s |
+| MTP draft acceptance | 75.73% |
+| Prefill, 436 tokens | **257.13 tok/s** (median latency 1.690 s) |
+| Prefill, 1,589 tokens | **314.78 tok/s** (median 5.051 s) |
+| Prefill, 6,197 tokens | **377.93 tok/s** (median 16.387 s) |
 
-Mechanism: on sm_60 `ggml_cuda_dp4a` expands to 4 BFE + 4 XMAD, so a K-quant matvec is
-instruction-bound at ~182–197 GB/s against ~540 GB/s of measured HBM. Bit-transposing each group of
-8 weights into one plane byte per quant bit replaces the nibble extract with a 256-entry
-shared-memory lookup, `dot = Σ_b 2^b T[i_b]`, keeping the min/offset term. The repack is **in place**
-(same bytes, permuted), so it costs no extra VRAM — which matters when the model already fills the card.
+Three trials were run at each prompt length. Raw results are in [`data/v0.2/`](data/v0.2/).
 
-Verified: perplexity identical to four decimals (PPL 5.0777 both arms, `-b 1` to force the decode
-path), byte-identical 328-char completion at temp 0, per-tensor `nbad=0` at ~1e-6 max abs error.
+### Why this is the default rather than the fastest arm
 
-Caveats, stated plainly: the gain is workload-shaped (Q4_K experts only — IQ2_S gate/up tensors are
-untouched), the fused gate/up and shared-expert paths fall back to stock, and at `--n-cpu-moe 12`
-the staging buffer does not fit so the win shows up at `--n-cpu-moe 14` instead.
+The speed/context frontier is real. Removing more expert layers from the GPU
+buys context at a modest decode cost:
 
-## Serving
+| Context | KV | MoE layers on CPU | Mean decode tok/s | Note |
+|---:|---|---:|---:|---|
+| 22,528 | F16 | 4 | ~50.0 | Fast, but too small for the agent in practice |
+| 65,536 | F16 | 10 | 41.88 | Full-precision KV, 64K |
+| 131,072 | q8_0 | 10 | 40.82 | 128K fits |
+| 143,360 | q8_0 | 11 | 40.16 | 140K |
+| 159,744 | q8_0 | 12 | 38.80 | 156K |
+| 176,128 | q8_0 | 13 | 38.78 | 172K |
+| 192,512 | q8_0 | 14 | 37.86 | 188K |
+| 262,144 | q8_0 | 19 | 33.74 | Fits, but only ~66 MiB VRAM free: rejected as unsafe default |
+| **245,760** | **q8_0** | **19** | **33.80** | **Deployed; hundreds of MiB headroom** |
 
-```bash
-# one model on the card at a time
-scripts/serve.sh              # llama-server on :8110, 32k ctx
-scripts/bench.sh              # the numbers above
-scripts/q4-lean-harness "task"  # lean Hermes profile (~4k prompt) against the endpoint
-```
+The 22K profile ran at ~50 tok/s but failed as an agent configuration: a coding
+client's fixed prompt/tool overhead consumed ~17K tokens before the user typed
+anything. The large-context profile is slower per token yet far more useful.
 
-`scripts/q4-lean-harness` exists because a skill-heavy agent prompt (~30.8k tokens) cannot fit a
-local window. The lean profile measures **3,950 prompt tokens** and completes real tool loops
-(measured: fix a failing test in 5 API calls / 7 tool calls; read hostname + free disk, both
-verified against the machine).
+### Rejected approaches
 
-## Reproduce
+* **Host-RAM KV cache (`-nkvo`).** With four CPU expert layers it fit, but decode
+  collapsed to **4.9–5.1 tok/s**. With two layers it failed during MTP context
+  allocation. Keeping KV on the GPU in q8_0 was dramatically faster.
+* **Longer MTP drafts.** `--spec-draft-n-max 2` reached ~40 tok/s at the old
+  profile; lengths 3/4/5 fell to 38.2/32.7/30.4. One draft token was best here.
+* **Higher MTP probability thresholds.** Raised acceptance statistics without
+  improving end-to-end throughput.
+* **256K at the reliability edge.** It completed a short trial but left only
+  66 MiB free after warm-up. The default was reduced to 240K.
+* **Older local forks.** One custom LUT build loaded the GGUF but ran around
+  2.8 tok/s on this Qwen4 variant; another could not load the tensor layout.
+  Neither is part of the v0.2 release artifacts.
 
-1. llama.cpp at the commit this patch applies to, `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=60`,
-   **CUDA 12.x** (CUDA 13 cannot compile sm_60), driver ≤ 580.
-2. Apply `patches/0001-*.patch`.
-3. Qwen4 needs a tokenizer pre-type the November tree lacks — 4 lines mapping `qwen4` to the
-   qwen35 pre-tokenizer with `ignore_merges`.
-4. `scripts/serve.sh` with `-ot per_layer_token_embd=CPU --n-cpu-moe 12 -fa off-or-auto`.
+## Long-context validation
 
-## Limits
+On a fresh q8_0 cache, a **75,336-token** archive prompt contained three unique
+records at roughly 25%, 50%, and 75% depth. Qwen4 returned all three exact tags
+in order and stopped normally.
 
-- 31 GB of weights against 26 GB of page cache: the model evicts itself, and this box was
-  OOM-killed mid-benchmark once. 64 GB of RAM is the fix; no flag substitutes for it.
-- Cold first prompt on a thrashed cache: 23 tok/s prefill / 244 s TTFT vs 334 / 17 s warm.
-- Depth kills prefill: 423 → 62 tok/s between a 5.7k and a 23.9k prompt.
-- This is a single-card result. Do not read it as a promise for two P100s or for a different quant.
+| Measurement | Result |
+|---|---:|
+| Prompt tokens, cache miss | 75,336 |
+| Prefill wall time | 304.48 s |
+| Average prompt throughput | 247.43 tok/s |
+| Final answer | 66 tokens, all three exact tags present |
+| Average decode on that short answer | 23.77 tok/s |
+| VRAM before / after | stable at 15,892 MiB used, 378 MiB free |
+| Server restarts | 0 |
 
-## License / provenance
+Starting prefill was around 340 tok/s and declined to about 250 tok/s near
+75K. A fresh huge prompt is therefore a multi-minute operation on this card.
+Prefix caching makes follow-up turns much cheaper; a warmed small request took
+seconds rather than minutes.
 
-The patch here is ours. The engine work it builds on — `junkgpulab/llama.cpp-p100` (sm_60 kernels)
-and `Kmic-68`'s patch series — is theirs; this is additive, not a fork of their optimisations.
-Qwen4-35B-A3B weights are Apache-2.0 per the upstream model card.
+Raw result: [`data/v0.2/long-context-validation.json`](data/v0.2/long-context-validation.json).
+This is a retrieval/coherence check, **not** a claim that q8_0 KV is lossless
+for every workload. q8_0 was chosen because F16 KV cannot hold this window at
+useful occupancy on a 16 GiB card.
+
+## Agent use: OMP at 240K
+
+The motivating workload was OMP 19.4.8 using a local coding model. Three
+separate limits had to be fixed; increasing `n_ctx` alone was not enough.
+
+1. **Client window must match the server.** The custom OMP model was updated
+   from `contextWindow: 22528` to `245760`. A stale 32K advertisement against a
+   22K server is also wrong; both sides must agree.
+2. **Output budget is separate from prompt capacity.** OMP's `maxTokens` was
+   only 8,192 while the model's high thinking effort could spend the entire
+   budget on hidden reasoning. Three requests each generated exactly 8,192
+   tokens and stopped with `length` and no answer; one took 335.6 s. Raising
+   `maxTokens` to **65,536** gives reasoning plus final text room inside the
+   240K window. Setting the default effort to **low** keeps interactive turns
+   responsive. Saved sessions can retain `[high]`; override it explicitly on
+   resume.
+3. **Finite windows still need working memory.** We enabled OMP's
+   notes-backed context management (`context_notes`, `new_context`, and
+   recoverable `history://current/full`), added a short user-level
+   `AGENTS.md` pointer to a local working wiki, and recorded durable host and
+   project facts there. This keeps plans and state outside hidden reasoning.
+
+Observed after those fixes:
+
+* OMP searched and read the local wiki through Qwen4 tool calls and answered
+  questions from it.
+* `context_notes` wrote a working note and read it back through real tool calls.
+* After more than an hour of real use, the P100 stayed healthy with zero
+  restarts and the conversation reached **104,850 tokens** without truncation
+  — about 42.7% of the 240K window. Shorter intermediate turns reached 81,735
+  and 104,400 tokens.
+* A low-effort test generated 160 tokens in 5.03 s decode (~31.6 tok/s) after
+  its cold prefill, far below the output ceiling.
+
+Sanitized starting points and the upstream research notes are in
+[`docs/OMP-AGENT.md`](docs/OMP-AGENT.md), [`examples/`](examples/), and
+[`docs/v0.2/UPSTREAM-OMP-RESEARCH.md`](docs/v0.2/UPSTREAM-OMP-RESEARCH.md).
+They contain no API credentials or private conversation data.
+
+## Reproduce or inspect
+
+* Full v0.2 report and caveats: [`docs/V0.2-240K.md`](docs/V0.2-240K.md)
+* Agent integration and upstream OMP research: [`docs/OMP-AGENT.md`](docs/OMP-AGENT.md)
+* Config templates: [`examples/`](examples/)
+* Benchmark/validation clients: [`tools/bench_http.py`](tools/bench_http.py), [`tools/validate_long_context.py`](tools/validate_long_context.py)
+* Raw final JSON and CSV: [`data/v0.2/`](data/v0.2/)
+* Historical kernel work: [`docs/V0.1-README.md`](docs/V0.1-README.md), [`patches/`](patches/), [`docs/FINDINGS.md`](docs/FINDINGS.md)
+
+The v0.2 deployment was measured on one machine, with other GPU renderers
+paused and with the model and runtime vector already local. It does not
+redistribute model weights. See the v0.2 report for the exact environment,
+sampling settings, failures, and the boundary between measured facts and
+operational guidance.
+
+## License and provenance
+
+Repository code and original notes are MIT-licensed as in [LICENSE](LICENSE).
+Qwen4-35B-A3B weights are upstream Apache-2.0; the v0.1 kernel work credits its
+upstream authors in the archived README. OMP is a separate open-source project;
+its v19.4.8 documentation was consulted at the matching GitHub tag and is cited,
+not bundled as project code.

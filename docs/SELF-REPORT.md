@@ -1,5 +1,8 @@
 # Self-report: what the model thinks it needs
 
+> **Historical v0.1 appendix.** This records the earlier IQ4_XS/LUT deployment. The v0.2 work
+> revisited agent usability with a much larger KV-backed window; see [V0.2-240K.md](V0.2-240K.md).
+
 Asked Qwen4-35B-A3B, through its own endpoint, to rank what would most improve its usefulness in
 *this* deployment. Verbatim, unedited. Below it: what we measured against each claim.
 

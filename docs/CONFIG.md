@@ -1,5 +1,9 @@
 # Config rationale — every flag, and why
 
+> **Historical v0.1 configuration.** These flags target the earlier two-shard IQ4_XS model on port
+> 8110 with custom LUT patches. They are not the v0.2 deployment recipe. See
+> [V0.2-240K.md](V0.2-240K.md) and [`examples/`](../examples/) for the current Q2_K + MTP profile.
+
 The served command:
 
 ```bash
