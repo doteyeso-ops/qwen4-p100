@@ -7,6 +7,6 @@ providers:
       apiKey: local
       models:
          - id: qwen4-35b-a3b-unc
-           name: Qwen4-35B-A3B Q2_K (P100, 240K, high reasoning)
+           name: Qwen4-35B-A3B UD-Q4_K_XL (P100, 240K, high reasoning)
            contextWindow: 245760
            maxTokens: 65536

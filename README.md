@@ -3,7 +3,20 @@
 Measured serving and agent-integration notes for a 2016 Tesla P100-PCIE-16GB:
 no tensor cores, no second GPU, one 16 GiB card, 62 GiB of host RAM.
 
-**v0.2 headline: 240K-token KV-backed context · 33.80 tok/s mean decode · 75,336-token retrieval test passed · real OMP session reached 104,850 tokens**
+**Current v0.2.2 production: Qwen4-35B-A3B UD-Q4_K_XL · 245,760-token context · ~22–24 tok/s decode · high-effort coding agent verified.**
+
+> **v0.2.2 upgrade — higher-precision Qwen4 for actual task completion.**
+> Removing the control vector was necessary but not sufficient. The original
+> `ggml-org` Q2_K could solve short fresh repairs, yet on a longer real task at
+> ~122K context it still degenerated into repeated “let me reconsider / let me
+> write it” prose without calling a tool. Production now serves the **current
+> Qwen4 model in Unsloth UD-Q4_K_XL**, 33.75 GiB over two SHA-256-verified
+> shards, at the full 240K window with 32 of 40 MoE layers on host RAM. It
+> measured **14,143 MiB VRAM used / 2,127 MiB free**, ~22–24 tok/s decode and
+> ~150 tok/s prefill. It passed raw high-effort reasoning and an OMP end-to-end
+> edit→test→self-correct→retest cycle. See
+> [the v0.2.2 report](docs/V0.2.2-Q4-XL.md). The Q2_K numbers below are the
+> historical v0.2 speed/capacity record, not the current throughput.
 
 > **v0.2.1 correction — control vector removed; high reasoning restored.**
 > Later controlled testing found that the `-0.15` refusal-control vector used
@@ -33,7 +46,7 @@ profile.** The new result is not a faster kernel: it trades decode throughput
 for a much larger usable context and enough output budget for an actual coding
 agent.
 
-| | v0.2 final profile |
+| | v0.2 historical benchmark profile |
 |---|---|
 | GPU | 1× Tesla P100-PCIE-16GB, `sm_60`, 16,384 MiB |
 | Host | Dell Precision T3600, Xeon E5-1650 6c/12t, 62 GiB usable RAM |
@@ -49,9 +62,9 @@ agent.
 | Measured VRAM | **15,892 MiB used / 378 MiB free** after warm-up and long-context use |
 | Measured host RAM | over 47 GiB still available while serving |
 
-The corrected production server command is in
+The current production server command is in
 [`examples/qwen4-240k.service.example`](examples/qwen4-240k.service.example).
-The original v0.2 speed runs loaded the now-removed refusal vector.
+The original v0.2 speed runs used Q2_K and loaded the now-removed refusal vector.
 
 ## Measured performance
 

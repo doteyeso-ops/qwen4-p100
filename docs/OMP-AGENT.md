@@ -10,6 +10,13 @@ memory/latency policy**—and the served model's reasoning must be intact.
 > reasoning. It is removed from the corrected production recipe; high effort
 > and the official sampling below are the final settings. `low` and
 > `thinking off` were interim workarounds and are not recommended.
+>
+> **v0.2.2 update:** the long real task also defeated plain Q2_K at ~122K
+> context. Production now uses Qwen4 **UD-Q4_K_XL** at the same high effort,
+> official sampling and 240K advertised capacity, with 32 CPU MoE layers.
+> The model display name is `Qwen4-35B-A3B UD-Q4_K_XL (P100, 240K, high reasoning)`.
+> All client settings in this guide remain; see
+> [`V0.2.2-Q4-XL.md`](V0.2.2-Q4-XL.md) for the upgraded server.
 
 ## 1. Point the provider at the P100
 
@@ -25,7 +32,7 @@ providers:
       apiKey: local
       models:
          - id: qwen4-35b-a3b-unc
-           name: Qwen4-35B-A3B Q2_K (P100, 240K, high reasoning)
+           name: Qwen4-35B-A3B UD-Q4_K_XL (P100, 240K, high reasoning)
            contextWindow: 245760
            maxTokens: 65536
 ```
