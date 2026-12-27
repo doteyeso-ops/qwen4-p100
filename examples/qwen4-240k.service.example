@@ -1,4 +1,4 @@
-# Example systemd unit for the v0.2 Qwen4-35B-A3B single-P100 240K profile.
+# Example systemd unit for the corrected v0.2.1 Qwen4-35B-A3B single-P100 240K profile.
 # Adjust paths/user to the host. The P100 is dedicated to this server while active.
 [Unit]
 Description=Qwen4-35B-A3B Q2_K - 240K-context single-P100 profile
@@ -9,21 +9,23 @@ Wants=network-online.target
 Type=simple
 User=qwen
 Group=qwen
-# Upstream-based llama.cpp build supporting qwen4exp, MTP, and control vectors.
+# Upstream-based llama.cpp build supporting qwen4exp and MTP.
 ExecStart=/opt/llama.cpp/build/bin/llama-server \
   -m /srv/models/qwen4/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf \
   --alias qwen4-35b-a3b-unc --host 0.0.0.0 --port 8111 \
   -c 245760 -b 2048 -ub 512 -np 1 -ngl 99 -t 6 \
   --n-cpu-moe 19 -ctk q8_0 -ctv q8_0 -lzm off \
   --jinja --cache-reuse 256 \
+  --temp 1.0 --top-k 20 --top-p 0.95 --min-p 0.0 \
+  --presence-penalty 0.0 --repeat-penalty 1.0 \
   -md /srv/models/qwen4/mtp-Qwen4-35B-A3B-Q4_0.gguf \
-  --spec-type draft-mtp --spec-draft-n-max 1 \
-  --control-vector-scaled /srv/models/cvec/q4-refusal.gguf:-0.15 \
-  --control-vector-layer-range 10 30
+  --spec-type draft-mtp --spec-draft-n-max 1
 
-# For the unmodified base model, omit the two --control-vector* lines.
+# Do not load a refusal-steering control vector for coding-agent use. In our
+# tests a -0.15 vector across layers 10-30 caused reasoning loops and failed
+# tool recovery. The base model without it completed the repair.
+# Sampling above follows Qwen4's thinking-mode recommendation.
 # On a host with less than about 47 GiB available RAM, test headroom first.
-# The optional vector is a runtime behavior control, not modified weights.
 Restart=on-failure
 RestartSec=5
 TimeoutStartSec=1200

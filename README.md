@@ -5,6 +5,17 @@ no tensor cores, no second GPU, one 16 GiB card, 62 GiB of host RAM.
 
 **v0.2 headline: 240K-token KV-backed context · 33.80 tok/s mean decode · 75,336-token retrieval test passed · real OMP session reached 104,850 tokens**
 
+> **v0.2.1 correction — control vector removed; high reasoning restored.**
+> Later controlled testing found that the `-0.15` refusal-control vector used
+> during the v0.2 speed runs degraded coding-agent reasoning. With it, Qwen4
+> looped in planning prose or failed to self-correct. The same Q2_K weights
+> without the vector finished a real four-test repair through OMP, including a
+> failed first test and a corrective tool call. Production now uses plain
+> Q2_K, official thinking-mode sampling, and OMP `high` effort. See
+> [the reasoning-fix report](docs/V0.2.1-REASONING-FIX.md). v0.2 speed and
+> capacity measurements remain the record of that tested profile; the
+> corrected profile was validated for reasoning and tool use, not re-benchmarked.
+
 This is a field report plus reproducible configuration, not a new model checkpoint.
 It records what ran, what it cost, what failed, and where the measurements stop.
 
@@ -33,13 +44,14 @@ agent.
 | Context | **245,760 tokens (240K)** |
 | Main KV cache | **q8_0 K and V, resident on GPU** |
 | Expert placement | **19 of 40 MoE layers in host RAM**, remaining 21 layers on GPU |
-| Runtime vector | Existing refusal-control vector, scale `-0.15`, layers 10–30, unchanged |
+| Runtime vector | **None** in corrected production. The earlier `-0.15` vector, layers 10–30, was removed after it degraded reasoning |
 | API | `http://<p100-host>:8111/v1`, model alias `qwen4-35b-a3b-unc` |
 | Measured VRAM | **15,892 MiB used / 378 MiB free** after warm-up and long-context use |
 | Measured host RAM | over 47 GiB still available while serving |
 
-The server command used for all v0.2 measurements is in
+The corrected production server command is in
 [`examples/qwen4-240k.service.example`](examples/qwen4-240k.service.example).
+The original v0.2 speed runs loaded the now-removed refusal vector.
 
 ## Measured performance
 
@@ -135,14 +147,23 @@ separate limits had to be fixed; increasing `n_ctx` alone was not enough.
    budget on hidden reasoning. Three requests each generated exactly 8,192
    tokens and stopped with `length` and no answer; one took 335.6 s. Raising
    `maxTokens` to **65,536** gives reasoning plus final text room inside the
-   240K window. Setting the default effort to **low** keeps interactive turns
-   responsive. Saved sessions can retain `[high]`; override it explicitly on
-   resume.
+   240K window.
 3. **Finite windows still need working memory.** We enabled OMP's
    notes-backed context management (`context_notes`, `new_context`, and
    recoverable `history://current/full`), added a short user-level
    `AGENTS.md` pointer to a local working wiki, and recorded durable host and
    project facts there. This keeps plans and state outside hidden reasoning.
+4. **The model's reasoning must actually be intact.** The refusal vector was
+   the hidden blocker. OMP could send `high` effort correctly, but the served
+   model with the vector still degenerated. Removing the vector restored
+   coherent thinking, tool calls, and recovery from a failed test. `low` and
+   `thinking off` were interim workarounds, not the final configuration.
+
+The corrected OMP configuration pins the model role to `:high`, sets Qwen4's
+official thinking-mode sampling (`temperature=1.0`, `top_p=0.95`, `top_k=20`,
+`min_p=0.0`, `presence_penalty=0.0`, `repetition_penalty=1.0`), and leaves
+intent tracing off. Qwen's model card recommends `high` for ordinary tasks and
+warns that lower effort can increase retries and overall agent latency.
 
 Observed after those fixes:
 
@@ -153,8 +174,11 @@ Observed after those fixes:
   restarts and the conversation reached **104,850 tokens** without truncation
   — about 42.7% of the 240K window. Shorter intermediate turns reached 81,735
   and 104,400 tokens.
-* A low-effort test generated 160 tokens in 5.03 s decode (~31.6 tok/s) after
-  its cold prefill, far below the output ceiling.
+* In a fresh controlled coding repair, the corrected production model made an
+  initially incomplete edit, observed the failing test, issued a corrective
+  tool call, reran the suite, and returned the correct answer. All four tests
+  passed when verified independently. A second production check issued a bash
+  tool call and correctly reported **4 tests passed, 0 failed**.
 
 Sanitized starting points and the upstream research notes are in
 [`docs/OMP-AGENT.md`](docs/OMP-AGENT.md), [`examples/`](examples/), and
@@ -163,7 +187,8 @@ They contain no API credentials or private conversation data.
 
 ## Reproduce or inspect
 
-* Full v0.2 report and caveats: [`docs/V0.2-240K.md`](docs/V0.2-240K.md)
+* Reasoning-fix evidence and corrected configuration: [`docs/V0.2.1-REASONING-FIX.md`](docs/V0.2.1-REASONING-FIX.md)
+* Full v0.2 report and caveats: [`docs/V0.2-240K.md`](docs/V0.2-240K.md) (speed/capacity record; its vector and low-effort choices are superseded by the correction above)
 * Agent integration and upstream OMP research: [`docs/OMP-AGENT.md`](docs/OMP-AGENT.md)
 * Config templates: [`examples/`](examples/)
 * Benchmark/validation clients: [`tools/bench_http.py`](tools/bench_http.py), [`tools/validate_long_context.py`](tools/validate_long_context.py)
@@ -171,7 +196,7 @@ They contain no API credentials or private conversation data.
 * Historical kernel work: [`docs/V0.1-README.md`](docs/V0.1-README.md), [`patches/`](patches/), [`docs/FINDINGS.md`](docs/FINDINGS.md)
 
 The v0.2 deployment was measured on one machine, with other GPU renderers
-paused and with the model and runtime vector already local. It does not
+paused and with the model already local. It does not
 redistribute model weights. See the v0.2 report for the exact environment,
 sampling settings, failures, and the boundary between measured facts and
 operational guidance.

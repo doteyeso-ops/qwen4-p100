@@ -1,9 +1,15 @@
 # Running a coding agent on local Qwen4: OMP 19.4.8 notes
 
 These are integration notes from the v0.2 deployment, not a claim that OMP is
-the only suitable client. Any OpenAI-compatible client needs to get three
+the only suitable client. Any OpenAI-compatible client needs to get several
 independent budgets right: **input context**, **output tokens**, and **working
-memory/latency policy**.
+memory/latency policy**—and the served model's reasoning must be intact.
+
+> **v0.2.1 correction:** configuration alone did not make the first deployment
+> reliable. A `-0.15` refusal-control vector was degrading the model's
+> reasoning. It is removed from the corrected production recipe; high effort
+> and the official sampling below are the final settings. `low` and
+> `thinking off` were interim workarounds and are not recommended.
 
 ## 1. Point the provider at the P100
 
@@ -19,7 +25,7 @@ providers:
       apiKey: local
       models:
          - id: qwen4-35b-a3b-unc
-           name: Qwen4-35B-A3B (P100, 240K)
+           name: Qwen4-35B-A3B Q2_K (P100, 240K, high reasoning)
            contextWindow: 245760
            maxTokens: 65536
 ```
@@ -65,28 +71,50 @@ The server had no output cap (`max_tokens: -1`, `n_predict: -1`); OMP's custom
 model advertised only 8,192 output tokens. That was smaller than the reasoning
 budget available to a `high`/`xhigh` thinking mode.
 
-Fixes in the client:
+Fix the output advertisement in the client:
 
 ```yaml
 # model entry
 maxTokens: 65536
-
-# ~/.omp/agent/config.yml
-defaultThinkingLevel: low
 ```
 
-The Qwen4 chat template supports `low`, `high`, and `xhigh` reasoning effort
-(`off` via explicit request). Low is a good interactive default for this
-24–34 tok/s hardware. Use high/xhigh only when the work justifies a longer
-wait. If an existing saved session still shows `[high]` after changing the
-default, launch explicitly:
+The final effort/sampling configuration is:
+
+```yaml
+# ~/.omp/agent/config.yml
+defaultThinkingLevel: high
+modelRoles:
+   default: qwen4-abl/qwen4-35b-a3b-unc:high
+   smol: qwen4-abl/qwen4-35b-a3b-unc:high
+   slow: qwen4-abl/qwen4-35b-a3b-unc:high
+temperature: 1.0
+topP: 0.95
+topK: 20
+minP: 0.0
+presencePenalty: 0.0
+repetitionPenalty: 1.0
+tools:
+   intentTracing: false
+```
+
+The Qwen4 chat template supports `low`, `high`, and `xhigh` reasoning effort.
+The model card recommends **high** for normal tasks and explicitly warns that
+lower effort can lead to insufficient analysis, failures and repeated retries
+in multi-turn agent work. `high` is the final OMP default here. The sampling
+values are the official thinking-mode recommendation; the server also sets
+them, including `top_k=20`. A fresh `omp` should show `[high]` on its status
+line. Change effort with Shift+Tab or make it explicit for a session:
 
 ```text
-omp --continue --thinking low
+omp --continue --thinking high
 ```
 
-or change effort with Shift+Tab. In the fixed deployment, a low-effort test
-generated 160 tokens in 5.03 s decode (~31.6 tok/s), far under the cap.
+**Do not stop at client tuning.** The original `-0.15` runtime control vector
+made the model generate thousands of planning tokens without calling tools or
+self-correcting. With the same Q2_K weights served without the vector and this
+client config, OMP completed a real edit→test→correct→retest cycle. All four
+tests passed. Details and controls are in
+[`V0.2.1-REASONING-FIX.md`](V0.2.1-REASONING-FIX.md).
 
 ## 4. Working memory: notes and external references survive finite windows
 
@@ -133,18 +161,22 @@ On the final P100 profile:
 * warmed short decode was **33.80 tok/s mean** across fixed benchmarks;
 * real long-form turns ran at roughly 24–32 tok/s depending on context/content;
 * a cold 75K-token prefill consumed **~5 minutes** of GPU time;
-* a fresh low-effort agent check paid ~70 s mainly for cold prompt processing,
-  then generated 160 tokens in ~5 s;
+* a fresh high-effort agent check paid ~70 s for cold prompt processing, then
+  generated a short tool call and final reply in roughly 13 s of combined
+  reasoning/generation;
+* the full no-vector self-correction run finished in about 134 s including
+  cold prefill and multiple tool turns;
 * cached continuations only process new suffix tokens, which is why prefix
   caching and stable prompt prefixes matter.
 
-The source configuration intentionally has a small verification surface:
-ordinary chat, exact long-context retrieval, and tool calling (file read/write,
-weather function schema, notes). It is not an evaluation of every OMP feature
-or every coding benchmark.
+Verification covers ordinary chat, exact long-context retrieval, tool calling
+(search/read/write, shell, notes), and a small but genuine coding repair with
+self-correction from a failing test. It is not a claim of frontier-model
+quality or a broad coding benchmark; this is a 35B model at Q2_K quality.
 
 ## 6. Further reading
 
 * [`V0.2-240K.md`](V0.2-240K.md) — server capacity/speed evidence
+* [`V0.2.1-REASONING-FIX.md`](V0.2.1-REASONING-FIX.md) — vector-root-cause A/B and verified final configuration
 * [`v0.2/UPSTREAM-OMP-RESEARCH.md`](v0.2/UPSTREAM-OMP-RESEARCH.md) — summarized official OMP documentation at the installed release tag
 * [`examples/`](../examples/) — sanitized config templates

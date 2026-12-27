@@ -1,5 +1,13 @@
 # Upstream OMP research notes (v19.4.8)
 
+> **Later correction:** the effort recommendation derived from early testing
+> (low effort / thinking off) was wrong for actual coding work. Qwen's own
+> model card recommends high effort for normal tasks and warns that low effort
+> can increase agent failures and retries. The final verified configuration
+> uses high effort and plain Q2_K without the refusal vector. The upstream OMP
+> research below remains a dated record of client behavior at v19.4.8; see
+> [the reasoning-fix report](../V0.2.1-REASONING-FIX.md) for the final recipe.
+
 Summarized 2026-12-26/27 from the public `can1357/oh-my-pi` repository at the
 installed release tag. These are third-party project documents, not this
 repository's code or a guarantee of behavior in every version. Links were

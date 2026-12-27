@@ -1,10 +1,21 @@
-# Relevant OMP 19.4.8 settings for a slower local model with a large window.
+# Relevant OMP 19.4.8 settings for a slower local Qwen4 model with a large window.
 # Merge into ~/.omp/agent/config.yml; do not overwrite unrelated settings.
-defaultThinkingLevel: low
+defaultThinkingLevel: high
 modelRoles:
-   default: qwen4-abl/qwen4-35b-a3b-unc
-   smol: qwen4-abl/qwen4-35b-a3b-unc
-   slow: qwen4-abl/qwen4-35b-a3b-unc
+   default: qwen4-abl/qwen4-35b-a3b-unc:high
+   smol: qwen4-abl/qwen4-35b-a3b-unc:high
+   slow: qwen4-abl/qwen4-35b-a3b-unc:high
+# Qwen4 official recommendations for thinking mode. OMP sends the fields it
+# supports; the matching server flags above also pin top_k.
+temperature: 1.0
+topP: 0.95
+topK: 20
+minP: 0.0
+presencePenalty: 0.0
+repetitionPenalty: 1.0
+tools:
+   # Keep reasoning internal; do not add an extra narration request per tool call.
+   intentTracing: false
 enabledModels:
    - qwen4-abl/*
 extendedContext: true
@@ -21,4 +32,6 @@ compaction:
 #
 # maxTokens is in models.yml, not here. Keep it above reasoning plus answer size.
 # A saved/resumed session may retain its old thinking level; launch with
-# --thinking low explicitly when changing effort for an existing conversation.
+# --thinking high explicitly when changing effort for an existing conversation.
+# The high default is deliberate: Qwen's model card warns that low effort can
+# cause insufficient analysis and repeated retries on agentic tasks.
